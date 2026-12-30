@@ -1,0 +1,169 @@
+/// Drawings: status shapes and the shared-time plot. Coordinates here are the drawings themselves.
+namespace homelab
+
+fn stroke(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, x: f32, y: f32, a: f32, b: f32) {
+    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(a, b), st)
+}
+
+/// A state's shape, so it reads without its color.
+@derive(Copy, Eq)
+pub enum Shape { Fine, Warning, Failure, Unknown, Item }
+
+pub fn level_shape(l: Level) -> Shape { match l { .Good => .Fine, .Warn => .Warning, .Bad => .Failure } }
+
+/// A tick, a triangle, a cross, an empty ring, or a dot for a thing that is simply there.
+fn mark(mut v: ui.View<Msg>, key: str, shape: Shape, rgb: u32) {
+    v.canvas_static(key, ui.Size { w: MARK, h: MARK }) { mut c =>
+        let pen = ui.canvas.StrokeStyle { ink: ink(rgb), width: 1.75, caps: ui.CAP_ROUND }
+        match shape {
+            .Fine => { stroke(mut c, pen, 1.5, 6.5, 4.5, 9.5); stroke(mut c, pen, 4.5, 9.5, 10.5, 2.5) }
+            .Warning => {
+                // The strokes give the filled triangle smooth, slightly round edges.
+                let (top, right, left) = (ui.canvas.Pt.new(6.0, 1.75), ui.canvas.Pt.new(10.75, 10.0), ui.canvas.Pt.new(1.25, 10.0))
+                c.tri_solid(top, right, left, ink(rgb), 0u32)
+                c.line(top, right, pen)
+                c.line(right, left, pen)
+                c.line(left, top, pen)
+            }
+            .Failure => { stroke(mut c, pen, 2.0, 2.0, 10.0, 10.0); stroke(mut c, pen, 10.0, 2.0, 2.0, 10.0) }
+            .Item => stroke(mut c, ui.canvas.StrokeStyle { width: 4.0, ..pen }, 6.0, 6.0, 6.01, 6.0)
+            .Unknown => c.arc(ui.canvas.Pt.new(6.0, 6.0), 4.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: ink(rgb), width: 1.75 })
+        }
+    }
+}
+
+/// The legend: CPU is a filled area, RAM a bare line, in the header and in the plot.
+fn swatch(mut v: ui.View<Msg>, p: Palette, area: bool) {
+    v.canvas_static("swatch", ui.Size { w: MARK, h: MARK }) { mut c =>
+        if area { stroke(mut c, ui.canvas.StrokeStyle { ink: ink(p.cpu_fill), width: 7.0 }, 0.0, 7.5, 12.0, 7.5) }
+        stroke(mut c, ui.canvas.StrokeStyle { ink: ink(if area { p.cpu } else { p.ram }), width: 2.0 }, 0.0, if area { 4.0 } else { 6.0 }, 12.0, if area { 4.0 } else { 6.0 })
+    }
+}
+
+// Room for the end dots at the right and for the pen at the top.
+const PLOT_RIGHT: f32 = 4.0
+const PLOT_TOP: f32 = 3.0
+const PLOT_PEN: f32 = 1.75
+const DOT: f32 = 6.0
+
+@derive(Copy)
+struct Axis { w: f32, h: f32, head: f32, span: f32 }
+
+fn Axis.x(a: Axis, t: f32) -> f32 { (a.w - PLOT_RIGHT) * (1.0 - (a.head - t) / a.span) }
+fn Axis.y(a: Axis, percent: f32) -> f32 { PLOT_TOP + (a.h - PLOT_TOP - 1.0) * (1.0 - percent / 100.0) }
+
+/// Which moment the pointer means, as whole rounds before the newest reading.
+pub fn plot_slot(x: f32, w: f32, span: i64, every: i64) -> i64 {
+    let ago = span.to_f32() * (1.0 - std.num.clamp(x / (w - PLOT_RIGHT), 0.0f32, 1.0f32))
+    (ago / every.to_f32()).round().to_i64()
+}
+
+/// A value on the line through `a` and `b` at moment `t`.
+fn between(a: Sample, b: Sample, hour: i64, t: f32, ram: bool) -> f32 {
+    let (x, y) = if ram { (a.ram, b.ram) } else { (a.cpu, b.cpu) }
+    let (ta, tb) = ((a.at - hour).to_f32(), (b.at - hour).to_f32())
+    if tb <= ta { return y.to_f32() }
+    std.f32.lerp(x.to_f32(), y.to_f32(), std.num.clamp((t - ta) / (tb - ta), 0.0f32, 1.0f32))
+}
+
+fn dot_at(mut c: ui.canvas.Ctx, x: f32, y: f32, rgb: u32) {
+    stroke(mut c, ui.canvas.StrokeStyle { ink: ink(rgb), width: DOT, caps: ui.CAP_ROUND }, x, y, x + 0.01, y)
+}
+
+/// Maximum line segments drawn per plot so triangles (`<= 120 <= CTX_TRIS`) and strokes
+/// (`<= 126 <= CTX_STROKES`) always fit one canvas box without dropping.
+pub const MAX_PLOT_SEGMENTS: u64 = 60
+const MAX_PLOT_POINTS: u64 = 61
+
+fn has_gap(samples: Vec<Sample>, from_idx: u64, to_idx: u64, limit: i64) -> bool {
+    for j in from_idx + 1..to_idx + 1 {
+        if samples[j].at - samples[j - 1].at > limit { return true }
+    }
+    false
+}
+
+/// Picks up to `MAX_PLOT_POINTS` sample indices on the stack (0 heap allocations).
+/// Short windows draw every sample; longer ones anchor both ends and pick the CPU peak
+/// inside each evenly sized interior bucket.
+pub struct PlotIndices { pub idx: [u64; 61], pub len: u64 }
+
+pub fn plot_indices(samples: Vec<Sample>) -> PlotIndices {
+    let n = samples.len()
+    let out = PlotIndices { idx: [0u64; 61], len: 0 }
+    if n <= MAX_PLOT_POINTS {
+        for i in 0..n { out.idx[i] = i }
+        out.len = n
+        return out
+    }
+    out.idx[0] = 0
+    let buckets = MAX_PLOT_POINTS - 2
+    let inner = n - 2
+    for b in 0..buckets {
+        let lo = 1 + b * inner / buckets
+        let hi = 1 + (b + 1) * inner / buckets
+        let best = lo
+        for j in lo + 1..hi {
+            if samples[j].cpu > samples[best].cpu { best = j }
+        }
+        out.idx[b + 1] = best
+    }
+    out.idx[MAX_PLOT_POINTS - 1] = n - 1
+    out.len = MAX_PLOT_POINTS
+    out
+}
+
+/// The recorded past of one machine, `span` seconds up to one hour. `head` is the moment at the right
+/// edge, in seconds after `hour`. Every machine gets the same two, so a vertical line is one moment. A gap in the readings stays a gap.
+fn plot(mut v: ui.View<Msg>, p: Palette, hist: History, live: bool, head: f32, span: f32, hour: i64, every: i64, pick: Option<i64>, w: f32, h: f32) {
+    v.canvas_static("plot", ui.Size { w, h }) { mut c =>
+        let axis = Axis { w, h, head, span }
+        let right = w - PLOT_RIGHT
+        let (cpu, ram) = (hue(p, live, p.cpu), hue(p, live, p.ram))
+        let fill = ink(if live { p.cpu_fill } else { p.hover })
+        let rail = ui.canvas.StrokeStyle { ink: ink(p.line), width: HAIRLINE }
+        let n = hist.samples.len()
+        let gap_limit = every * 2 + every / 2
+        let pts = plot_indices(hist.samples)
+        c.set_clip(ui.Rect.new(0.0, 0.0, right, h))
+        for i in 1..std.num.max(pts.len, 1u64) {
+            let (ia, ib) = (pts.idx[i - 1], pts.idx[i])
+            if has_gap(hist.samples, ia, ib, gap_limit) { continue }
+            let (a, b) = (hist.samples[ia], hist.samples[ib])
+            let (x0, x1) = (axis.x((a.at - hour).to_f32()), axis.x((b.at - hour).to_f32()))
+            let p0 = ui.canvas.Pt.new(x0, axis.y(a.cpu.to_f32()))
+            let p1 = ui.canvas.Pt.new(x1, axis.y(b.cpu.to_f32()))
+            let (b0, b1) = (ui.canvas.Pt.new(x0, axis.y(0.0)), ui.canvas.Pt.new(x1, axis.y(0.0)))
+            c.tri(p0, p1, b1, fill, fill, fill, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+            c.tri(p0, b1, b0, fill, fill, fill, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        }
+        c.clear_clip()
+        for level in [0.0f32, 50.0, 100.0] { let y = axis.y(level).floor() + 0.5; stroke(mut c, rail, 0.0, y, right, y) }
+        c.set_clip(ui.Rect.new(0.0, 0.0, right, h))
+        for i in 1..std.num.max(pts.len, 1u64) {
+            let (ia, ib) = (pts.idx[i - 1], pts.idx[i])
+            if has_gap(hist.samples, ia, ib, gap_limit) { continue }
+            let (a, b) = (hist.samples[ia], hist.samples[ib])
+            let (x0, x1) = (axis.x((a.at - hour).to_f32()), axis.x((b.at - hour).to_f32()))
+            let pen = ui.canvas.StrokeStyle { ink: ink(cpu), width: PLOT_PEN, caps: ui.CAP_ROUND }
+            stroke(mut c, ui.canvas.StrokeStyle { ink: ink(ram), ..pen }, x0, axis.y(a.ram.to_f32()), x1, axis.y(b.ram.to_f32()))
+            stroke(mut c, pen, x0, axis.y(a.cpu.to_f32()), x1, axis.y(b.cpu.to_f32()))
+        }
+        c.clear_clip()
+        if n == 0 { return }
+        if pick is .Some(at) {
+            let x = axis.x((at - hour).to_f32()).floor() + 0.5
+            stroke(mut c, ui.canvas.StrokeStyle { ink: ink(p.text), width: HAIRLINE }, x, 0.0, x, h)
+            if hist.near(at, every) is .Some(s) {
+                dot_at(mut c, x, axis.y(s.ram.to_f32()), ram)
+                dot_at(mut c, x, axis.y(s.cpu.to_f32()), cpu)
+            }
+            return
+        }
+        let last = hist.samples[n - 1]
+        let prev = if n > 1 { hist.samples[n - 2] } else { last }
+        let t = std.num.min(head, (last.at - hour).to_f32())
+        if axis.x(t) < 0.0 { return }
+        dot_at(mut c, axis.x(t), axis.y(between(prev, last, hour, t, true)), ram)
+        dot_at(mut c, axis.x(t), axis.y(between(prev, last, hour, t, false)), cpu)
+    }
+}

@@ -1,0 +1,511 @@
+/// Asking the machines. Every command here only reads: `kubectl get`, `systemctl show`,
+/// `systemctl list-units`, `sqlite3 -readonly`, `cat` and `df`.
+namespace homelab
+
+const LIMIT_NS: u64 = 8_000_000_000
+pub const EVERY_S: i64 = 10
+
+// Leave the first half-second CPU sample free of the worktree scan.
+const GROVE: str = "sleep 1 && exec nice -n 10 ~/.local/bin/grove --json"
+pub const GROVE_S: i64 = 60
+
+const SHOW: str = "--timestamp=unix -p Id,LoadState,ActiveState,SubState,ActiveEnterTimestamp"
+
+fn k3s_script() -> str {
+    "kubectl --request-timeout=6s get nodes --no-headers && echo $CUT && kubectl --request-timeout=6s get pods -A --no-headers"
+}
+
+fn hermes_script() -> str {
+    "systemctl --user show $SHOW hermes-gateway && echo $CUT && cat ~/.hermes/gateway_state.json && echo && echo $CUT && sqlite3 -readonly -json ~/.hermes/kanban.db \"select title, assignee, status, started_at from tasks where status not in ('done','archived') order by started_at desc\""
+}
+
+fn services_script(system: str, user: str) -> str {
+    "systemctl show $SHOW $system && echo $CUT && systemctl --user show $SHOW $user && echo $CUT && systemctl list-units --failed --plain --no-legend && systemctl --user list-units --failed --plain --no-legend"
+}
+
+/// The last run of every thread that is neither settled, archived nor deleted.
+fn threads_script() -> str {
+    "sqlite3 -readonly -json ~/.t3/userdata/statev2.sqlite \"select t.title, r.status, coalesce(r.completed_at, r.requested_at) as at from orchestration_v2_projection_runs r join orchestration_v2_projection_threads t using(thread_id) where r.status in ('queued','preparing','starting','running','waiting','failed') and t.deleted_at is null and t.archived_at is null and json_extract(t.payload_json,'\\$.settledAt') is null and r.ordinal = (select max(ordinal) from orchestration_v2_projection_runs x where x.thread_id = r.thread_id) order by at desc\""
+}
+
+fn machine_script() -> str {
+    "cat /proc/loadavg && nproc && cat /proc/uptime && grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo && head -1 /proc/stat && sleep 0.5 && head -1 /proc/stat && echo $CUT && LC_ALL=C df -lPT -B1 -x tmpfs -x devtmpfs -x efivarfs -x overlay -x squashfs"
+}
+
+/// ssh with the user's own config and keys, never a prompt. One connection is shared by all
+/// checks and closes a minute after the last one.
+fn over_ssh(host: str, run_dir: str, script: str) -> std.sys.Command {
+    let c = std.sys.command("ssh")
+    for a in ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2"] { c.args.push(a.clone()) }
+    if run_dir != "" {
+        for a in ["ControlMaster=auto", "ControlPersist=60", "ControlPath=$run_dir/homelab-dash-%C"] { c.args.push("-o"); c.args.push(a.clone()) }
+    }
+    c.args.push(host.clone())
+    c.args.push(script.clone())
+    c.timeout_ns = LIMIT_NS
+    c
+}
+
+fn on_this_pc(script: str) -> std.sys.Command {
+    let c = std.sys.command("sh")
+    c.args.push("-c")
+    c.args.push(script.clone())
+    c.timeout_ns = LIMIT_NS
+    c
+}
+
+/// The answer's text, or one plain sentence on why there is none. `where` is empty for this PC.
+pub fn answer(o: std.sys.Output, where_: str) -> Result<str, str> {
+    let said = last_line(o.stderr)
+    if o.timed_out { return .Err("No answer${if where_ == "" { "" } else { " from $where_" }} within ${LIMIT_NS / 1_000_000_000} seconds") }
+    match o.status {
+        .Code { code: 0 } => .Ok(o.stdout.clone())
+        .Code { code: 255 } if where_ != "" => .Err("Cannot reach $where_: ${if said == "" { "ssh failed" } else { said }}")
+        .Code { code } => .Err(if said == "" { "The check failed with exit code $code" } else { "The check failed: $said" })
+        .Signal { number } => .Err("The check was stopped by signal $number")
+        .Unknown => .Err("The check could not start")
+    }
+}
+
+/// A failed answer keeps its own error; an answer that came but could not be parsed gets one.
+fn settle<T>(a: Result<str, str>, move r: Result<T, Bad>) -> Result<T, str> {
+    if a is .Err(e) { return .Err(e.clone()) }
+    match move r {
+        .Ok(v) => .Ok(move v)
+        .Err(bad) => .Err("Unexpected answer. ${bad.why}")
+    }
+}
+
+pub struct Arrived { pub reading: Reading, pub at: i64 }
+
+fn wall_now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Swappable collection boundary: `Demo` returns built-in readings in-process, `Static` returns
+/// test fixtures, and `Live` returns `.None` so the worker streams real local/SSH commands.
+pub service Collector {
+    fn emit_round(host: str, second: str, now: i64, scan: bool = true) -> Option<Vec<Reading>>
+}
+
+pub layer Collector.Live: Collector {
+    fn emit_round(_host: str, _second: str, _now: i64, _scan: bool) -> Option<Vec<Reading>> { .None }
+}
+
+/// Runs all checks enabled by `cfg` in parallel, streaming each reading into `sink`.
+pub fn live_collect_config(
+    cfg: Config,
+    mut sink: std.sync.Sink<Arrived>,
+    run_dir: str,
+    scan: bool,
+) -> bool needs { std.sys.Clock, std.sys.Process } {
+    let batch: Vec<std.sys.Command> = []
+    let tags: Vec<u64> = []
+    batch.push(on_this_pc(machine_script()))
+    tags.push(0)
+    if cfg.local_t3 {
+        batch.push(on_this_pc(threads_script()))
+        tags.push(1)
+    }
+    if cfg.local_system_units != "" || cfg.local_user_units != "" {
+        batch.push(on_this_pc(services_script(cfg.local_system_units, cfg.local_user_units)))
+        tags.push(10)
+    }
+    let host = cfg.primary.ssh_host
+    if host != "" {
+        batch.push(over_ssh(host, run_dir, machine_script()))
+        tags.push(2)
+        if cfg.primary.system_units != "" || cfg.primary.user_units != "" {
+            batch.push(over_ssh(host, run_dir, services_script(cfg.primary.system_units, cfg.primary.user_units)))
+            tags.push(3)
+        }
+        if cfg.primary.hermes {
+            batch.push(over_ssh(host, run_dir, hermes_script()))
+            tags.push(4)
+        }
+        if cfg.primary.k3s {
+            batch.push(over_ssh(host, run_dir, k3s_script()))
+            tags.push(5)
+        }
+        if cfg.primary.t3 {
+            batch.push(over_ssh(host, run_dir, threads_script()))
+            tags.push(6)
+        }
+    }
+    let second = cfg.secondary.ssh_host
+    if second != "" {
+        batch.push(over_ssh(second, run_dir, machine_script()))
+        tags.push(7)
+        if cfg.secondary.system_units != "" || cfg.secondary.user_units != "" {
+            batch.push(over_ssh(second, run_dir, services_script(cfg.secondary.system_units, cfg.secondary.user_units)))
+            tags.push(8)
+        }
+        if cfg.secondary.t3 {
+            batch.push(over_ssh(second, run_dir, threads_script()))
+            tags.push(9)
+        }
+    }
+    if scan {
+        if cfg.local_grove {
+            batch.push(on_this_pc(GROVE))
+            tags.push(11)
+        }
+        if host != "" && cfg.primary.grove {
+            batch.push(over_ssh(host, run_dir, GROVE))
+            tags.push(12)
+        }
+        if second != "" && cfg.secondary.grove {
+            batch.push(over_ssh(second, run_dir, GROVE))
+            tags.push(13)
+        }
+        if cfg.automations {
+            batch.push(on_this_pc(automations_script(false)))
+            tags.push(15)
+            if host != "" {
+                batch.push(over_ssh(host, run_dir, automations_script(cfg.primary.k3s)))
+                tags.push(16)
+            }
+            if second != "" {
+                batch.push(over_ssh(second, run_dir, automations_script(false)))
+                tags.push(17)
+            }
+        }
+    }
+    let auto_jobs: Vec<Job> = []
+    let auto_ok = false
+    let auto_err = ""
+    let out: Vec<std.sys.Output> = []
+    let progress = std.sys.batch_progress()
+    let count = batch.len()
+    let _ = std.sys.run_batch_each(batch, count, mut out, mut progress) { p, o =>
+        let tag = tags[p.last_index]
+        if tag == 15 || tag == 16 || tag == 17 {
+            let (where_, label) = match tag {
+                15 => ("", cfg.local_name.clone())
+                16 => (host.clone(), if cfg.primary.name != "" { cfg.primary.name.clone() } else { host.clone() })
+                _ => (second.clone(), if cfg.secondary.name != "" { cfg.secondary.name.clone() } else { second.clone() })
+            }
+            let a = answer(o, where_)
+            let text = if a is .Ok(t) { t.clone() } else { "" }
+            match settle(a, try parse_host_automations(label, text)) {
+                .Ok(list) => {
+                    auto_ok = true
+                    for j in move list { auto_jobs.push(move j) }
+                }
+                .Err(why) => {
+                    if auto_err == "" { auto_err = why }
+                    auto_jobs.push(Job {
+                        host: label.clone()
+                        name: "schedules"
+                        source: "Other"
+                        cadence: ""
+                        last: "-"
+                        due: "-"
+                        status: "Unreadable"
+                        problem: true
+                        overlap: ""
+                    })
+                }
+            }
+            true
+        } else {
+            let sent = sink.send(Arrived { reading: read_answer(tag, o, host, second), at: wall_now_s() })
+            sent is .Ok(_)
+        }
+    }
+    if scan && cfg.automations && !progress.stopped_early {
+        let reading = if auto_ok {
+            Reading.Jobs(.Ok(finalize_automations(move auto_jobs)))
+        } else {
+            Reading.Jobs(.Err(if auto_err == "" { "No schedule data" } else { move auto_err }))
+        }
+        let sent = sink.send(Arrived { reading, at: wall_now_s() })
+        return sent is .Ok(_)
+    }
+    !progress.stopped_early
+}
+
+/// Parses lightweight `/proc/meminfo` + `/proc/stat` lines for the metrics-only daemon.
+pub fn parse_metrics_light(text: str) -> Machine fails { Bad } {
+    let m = Machine { load1: 0.0, load5: 0.0, load15: 0.0, cores: 1, mem_total: 0, mem_free: 0, swap_total: 0, swap_free: 0, uptime_s: 0, disks: [] }
+    for line in text.lines() {
+        let w = words(line)
+        if w.len() < 2 { continue }
+        if w[0] == "cpu" {
+            if w.len() < 9 { fail Bad { why: "Incomplete /proc/stat" } }
+            let sample = Cpu {}
+            for j in 1..9 {
+                let ticks = num(w[j], "CPU ticks")?
+                sample.total += ticks
+                if j != 4 && j != 5 { sample.busy += ticks }
+            }
+            m.usage = sample.usage(m.cpu)
+            m.cpu = sample
+            continue
+        }
+        match w[0].clone() {
+            "MemTotal:" => m.mem_total = num(w[1], w[0])? * 1024
+            "MemAvailable:" => m.mem_free = num(w[1], w[0])? * 1024
+            _ => ()
+        }
+    }
+    if m.mem_total == 0 || m.mem_free > m.mem_total || m.cpu.total == 0 {
+        fail Bad { why: "Invalid lightweight metrics reading" }
+    }
+    m
+}
+
+fn first_line(text: str) -> str {
+    let end = text.find("\n") ?? text.len()
+    text[0..end].clone()
+}
+
+fn read_local_metrics_light(need_delta: bool) -> Result<Machine, str> needs { std.sys.Fs, std.sys.Clock } {
+    let mem: Option<str> = try std.sys.Fs.read_text("/proc/meminfo")
+    let st1: Option<str> = try std.sys.Fs.read_text("/proc/stat")
+    let .Some(meminfo) = mem else { return .Err("Local /proc read failed") }
+    let .Some(stat1) = st1 else { return .Err("Local /proc read failed") }
+    let s1 = first_line(stat1)
+    let text = if need_delta {
+        std.sys.Clock.sleep(std.time.nanos(250_000_000))
+        let st2: Option<str> = try std.sys.Fs.read_text("/proc/stat")
+        let .Some(stat2) = st2 else { return .Err("Local /proc read failed") }
+        "$meminfo\n$s1\n${first_line(stat2)}"
+    } else {
+        "$meminfo\n$s1"
+    }
+    match try parse_metrics_light(text) {
+        .Ok(m) => .Ok(move m)
+        .Err(_) => .Err("Local /proc read failed")
+    }
+}
+
+fn remote_metrics_script(need_delta: bool) -> str {
+    if need_delta {
+        "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo && head -1 /proc/stat && sleep 0.25 && head -1 /proc/stat"
+    } else {
+        "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo && head -1 /proc/stat"
+    }
+}
+
+fn read_remote_metrics_light(host: str, run_dir: str, need_delta: bool) -> Result<Machine, str> needs { std.sys.Process } {
+    let maybe: Option<std.sys.Output> = try std.sys.Process.run(over_ssh(host, run_dir, remote_metrics_script(need_delta)))
+    let .Some(o) = move maybe else { return .Err("Cannot reach $host: ssh could not start") }
+    let a = answer(o, host)
+    let text = if a is .Ok(t) { t.clone() } else { "" }
+    settle(a, try parse_metrics_light(text))
+}
+
+/// Metrics-only collection round for the daemon: zero-fork local `/proc` reads and sequential SSH.
+pub fn daemon_collect_metrics(cfg: Config, run_dir: str, need_delta: bool) -> Vec<Arrived> needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let out: Vec<Arrived> = []
+    out.push(Arrived { reading: .Local(read_local_metrics_light(need_delta)), at: wall_now_s() })
+    if cfg.primary.ssh_host != "" {
+        out.push(Arrived { reading: .Server(read_remote_metrics_light(cfg.primary.ssh_host, run_dir, need_delta)), at: wall_now_s() })
+    }
+    if cfg.secondary.ssh_host != "" {
+        out.push(Arrived { reading: .Second(read_remote_metrics_light(cfg.secondary.ssh_host, run_dir, need_delta)), at: wall_now_s() })
+    }
+    out
+}
+
+/// Runs one live collection round and returns every arrived reading.
+pub fn collect_once_live(cfg: Config, run_dir: str, scan: bool) -> Vec<Arrived> needs { std.sys.Clock, std.sys.Process } {
+    let ch: std.sync.Channel<Arrived> = std.sync.Channel.new(32)
+    let sink = ch.sink()
+    let _ = live_collect_config(cfg, mut sink, run_dir, scan)
+    std.sync.Sink.release(move sink)
+    let out: Vec<Arrived> = []
+    while ch.len() > 0 {
+        let a = ch.recv() ?? break
+        out.push(move a)
+    }
+    std.sync.Channel.release(move ch)
+    out
+}
+
+fn demo_unit(name: str, sub: str, since: i64) -> Unit {
+    Unit { name: name.clone(), load: "loaded", active: "active", sub: sub.clone(), since }
+}
+
+fn demo_readings(host: str, second: str, now: i64) -> Vec<Reading> {
+    let local_m = Machine {
+        usage: .Some(28), load1: 1.42, load5: 1.18, load15: 0.96, cores: 16
+        mem_total: 64 * 1024 * 1024 * 1024, mem_free: 41 * 1024 * 1024 * 1024
+        swap_total: 8 * 1024 * 1024 * 1024, swap_free: 8 * 1024 * 1024 * 1024
+        uptime_s: 148200
+        disks: [
+            Disk { mount: "/", used: 196 * 1024 * 1024 * 1024, free: 710 * 1024 * 1024 * 1024, total: 906 * 1024 * 1024 * 1024 }
+            Disk { mount: "/boot", used: 312 * 1024 * 1024, free: 1700 * 1024 * 1024, total: 2012 * 1024 * 1024 }
+        ]
+    }
+    let server_m = Machine {
+        usage: .Some(46), load1: 2.84, load5: 2.41, load15: 2.15, cores: 12
+        mem_total: 32 * 1024 * 1024 * 1024, mem_free: 11 * 1024 * 1024 * 1024
+        swap_total: 4 * 1024 * 1024 * 1024, swap_free: 3800 * 1024 * 1024
+        uptime_s: 1245600
+        disks: [
+            Disk { mount: "/", used: 342 * 1024 * 1024 * 1024, free: 118 * 1024 * 1024 * 1024, total: 460 * 1024 * 1024 * 1024 }
+            Disk { mount: "/var/lib/k3s", used: 92 * 1024 * 1024 * 1024, free: 148 * 1024 * 1024 * 1024, total: 240 * 1024 * 1024 * 1024 }
+        ]
+    }
+    let second_m = Machine {
+        usage: .Some(14), load1: 0.48, load5: 0.52, load15: 0.44, cores: 8
+        mem_total: 16 * 1024 * 1024 * 1024, mem_free: 11 * 1024 * 1024 * 1024
+        swap_total: 4 * 1024 * 1024 * 1024, swap_free: 4 * 1024 * 1024 * 1024
+        uptime_s: 691200
+        disks: [
+            Disk { mount: "/", used: 84 * 1024 * 1024 * 1024, free: 376 * 1024 * 1024 * 1024, total: 460 * 1024 * 1024 * 1024 }
+        ]
+    }
+    [
+        .Local(.Ok(move local_m))
+        .LocalThreads(.Ok(Threads {
+            running: [
+                Thread { title: "homelab-dash: Switchblade architecture", status: "running", at: now - 420 }
+                Thread { title: "blood-audio: synth preset QA", status: "waiting", at: now - 1350 }
+            ]
+            failed: []
+        }))
+        .Server(.Ok(move server_m))
+        .Services(.Ok(Services {
+            units: [
+                demo_unit("k3s", "running", now - 1245000), demo_unit("ssh", "running", now - 1245500), demo_unit("tailscaled", "running", now - 1245400), demo_unit("cron", "running", now - 1245500)
+                demo_unit("t3code", "running", now - 86400), demo_unit("opencode", "running", now - 86400), demo_unit("cloudflared-t3", "running", now - 432000), demo_unit("hermes-webapp-relay", "running", now - 86400)
+            ]
+            failed: []
+        }))
+        .Hermes(.Ok(Hermes {
+            gateway: demo_unit("hermes-gateway", "running", now - 172800), version: "1.0.8", agents: 2
+            links: [Link { name: "discord", state: "connected" }, Link { name: "telegram", state: "connected" }]
+            tasks: [Task { title: "Daily Blood release check", assignee: .Some("hermes"), status: "running", started_at: .Some(now - 90) }]
+            waiting: 2, blocked: 0
+        }))
+        .K3s(.Ok(K3s {
+            nodes: [Node { name: host.clone(), status: "Ready", version: "v1.36.2+k3s1" }]
+            pods: 25, sick: []
+        }))
+        .ServerThreads(.Ok(Threads {
+            running: [Thread { title: "Blood release check (every 6h)", status: "running", at: now - 180 }]
+            failed: [Thread { title: "Nightly backup verify", status: "failed", at: now - 5400 }]
+        }))
+        .Second(.Ok(move second_m))
+        .SecondServices(.Ok(Services {
+            units: [demo_unit("ssh", "running", now - 691000), demo_unit("cron", "running", now - 691000), demo_unit("t3code", "running", now - 172000), demo_unit("backup.timer", "waiting", now - 172000), demo_unit("sync.timer", "waiting", now - 172000)]
+            failed: []
+        }))
+        .SecondThreads(.Ok(Threads { running: [], failed: [] }))
+        .LocalServices(.Ok(Services {
+            units: [demo_unit("systemd-journald", "running", now - 148200), demo_unit("ssh", "running", now - 148000), demo_unit("backup.timer", "waiting", now - 148000), demo_unit("sync.timer", "waiting", now - 148000)]
+            failed: []
+        }))
+        .Grove(0, .Ok(Grove {
+            trees: [Tree { path: "/home/user/projects/homelab-dash", branch: "feat/switchblade-arch-headless", bytes: 48 * 1024 * 1024, linked: true, locked: false, broken: false }]
+            bytes: 48 * 1024 * 1024, unreadable: 0
+        }))
+        .Grove(1, .Ok(Grove {
+            trees: [Tree { path: "/home/user/projects/blood-3d", branch: "main", bytes: 612 * 1024 * 1024, linked: true, locked: false, broken: false }]
+            bytes: 612 * 1024 * 1024, unreadable: 0
+        }))
+        .Grove(2, .Ok(Grove { trees: [], bytes: 0, unreadable: 0 }))
+        .Jobs(.Ok([
+            Job { host: "server-1", name: "Blood release check", source: "T3", last: "2h ago", due: "in 4h", status: "OK", cadence: "every 6h", problem: false, overlap: "" }
+            Job { host: "Workstation", name: "sync.timer", source: "Timer", last: "3h ago", due: "tomorrow", status: "OK", cadence: "daily", problem: false, overlap: "Blood release check" }
+            Job { host: "server-1", name: "restic-weekly", source: "Timer", last: "8d ago", due: "overdue", status: "Late", cadence: "weekly", problem: true, overlap: "" }
+        ]))
+    ]
+}
+
+/// A made-up ten minutes: a calm desktop, a server with one build on it, an idle box.
+fn demo_cpu(machine: u64, i: u64) -> u64 {
+    let noise = (i * i * 37 + i * 101 + machine * 53) / 7 % 11
+    let swell = [0u64, 1, 3, 4, 6, 7, 6, 4, 3, 2, 1, 0][(i / 2 + machine * 5) % 12]
+    match machine {
+        0 => 18 + noise / 2 + swell
+        1 => if i >= 16 && i < 28 { [52u64, 71, 83, 86, 92, 88, 93, 90, 81, 84, 66, 51][i - 16] } else { 36 + noise / 2 + swell }
+        _ => 8 + noise / 3 + swell / 2
+    }
+}
+
+pub fn demo_lab(host: str, second: str, now: i64, zone: i64 = 0) -> Lab {
+    let lab = Lab { local_name: "Workstation", host: host.clone(), second: second.clone(), every: EVERY_S, now, zone }
+    for i in 0..60 {
+        let at = now - 2 - (60 - i).to_i64() * EVERY_S
+        for j in 0..3 { lab.history[j].samples.push(Sample { at, cpu: demo_cpu(j, i), ram: [35u64, 64, 32][j] + (i + j * 5) / 20 % 3 }) }
+    }
+    let rs = demo_readings(host, second, now)
+    for r in move rs { lab.take(move r, now - 2) }
+    lab
+}
+
+pub layer Collector.Demo: Collector {
+    fn emit_round(host: str, second: str, now: i64, _scan: bool) -> Option<Vec<Reading>> {
+        .Some(demo_readings(host, second, now))
+    }
+}
+
+fn doctor_check(label: str, cmd: std.sys.Command, required: bool, mut ok: bool) -> str needs { std.sys.Process } {
+    let maybe: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(o) = move maybe else {
+        if required { ok = false }
+        return "  [${if required { "FAIL" } else { "WARN" }}] $label: could not start"
+    }
+    match answer(o, "") {
+        .Ok(txt) => {
+            let first = last_line(txt)
+            if first == "" { "  [OK]   $label" } else { "  [OK]   $label ($first)" }
+        }
+        .Err(why) => {
+            if required { ok = false }
+            "  [${if required { "FAIL" } else { "WARN" }}] $label: $why"
+        }
+    }
+}
+
+/// Runs fast read-only environment & connectivity checks for `--doctor` using `cfg`.
+pub fn doctor_report_cfg(cfg: Config, run_dir: str) -> (bool, str) needs { std.sys.Process } {
+    let ok = true
+    let lines: Vec<str> = ["homelab-dash --doctor"]
+    let need_sqlite = cfg.local_t3
+        || (cfg.primary.ssh_host != "" && (cfg.primary.t3 || cfg.primary.hermes))
+        || (cfg.secondary.ssh_host != "" && cfg.secondary.t3)
+    let want_grove = cfg.local_grove
+        || (cfg.primary.ssh_host != "" && cfg.primary.grove)
+        || (cfg.secondary.ssh_host != "" && cfg.secondary.grove)
+    lines.push(doctor_check("sqlite3", on_this_pc("sqlite3 --version | awk '{print $$1}'"), need_sqlite, mut ok))
+    if want_grove {
+        lines.push(doctor_check("grove", on_this_pc("~/.local/bin/grove --version 2>/dev/null || test -x ~/.local/bin/grove && echo present"), false, mut ok))
+    }
+    if cfg.primary.ssh_host != "" {
+        lines.push(doctor_check("ssh ${cfg.primary.ssh_host}", over_ssh(cfg.primary.ssh_host, run_dir, "hostname"), true, mut ok))
+    }
+    if cfg.secondary.ssh_host != "" {
+        lines.push(doctor_check("ssh ${cfg.secondary.ssh_host}", over_ssh(cfg.secondary.ssh_host, run_dir, "hostname"), false, mut ok))
+    }
+    if cfg.primary.ssh_host == "" && cfg.secondary.ssh_host == "" {
+        lines.push("  [INFO] No remote SSH hosts configured — run 'homelab-dash --init' to create ~/.config/homelab-dash/config.toml")
+    }
+    let out = ""
+    for i in 0..lines.len() {
+        out = if i == 0 { lines[i].clone() } else { "$out\n${lines[i]}" }
+    }
+    (ok, out)
+}
+
+pub fn read_answer(ix: u64, o: std.sys.Output, host: str, second: str) -> Reading {
+    let a = answer(o, match ix { 0 | 1 | 10 | 11 | 14 => "", 7 | 8 | 9 | 13 => second, _ => host })
+    let text = if a is .Ok(t) { t.clone() } else { "" }
+    match ix {
+        0 => .Local(settle(a, try parse_machine(text)))
+        1 => .LocalThreads(settle(a, try parse_threads(text)))
+        2 => .Server(settle(a, try parse_machine(text)))
+        3 => .Services(settle(a, try parse_services(text)))
+        4 => .Hermes(settle(a, try parse_hermes(text)))
+        5 => .K3s(settle(a, try parse_k3s(text)))
+        6 => .ServerThreads(settle(a, try parse_threads(text)))
+        7 => .Second(settle(a, try parse_machine(text)))
+        8 => .SecondServices(settle(a, try parse_services(text)))
+        9 => .SecondThreads(settle(a, try parse_threads(text)))
+        10 => .LocalServices(settle(a, try parse_services(text)))
+        14 => .Jobs(settle(a, try parse_jobs(text)))
+        _ => .Grove(ix - 11, settle(a, try parse_grove(text)))
+    }
+}

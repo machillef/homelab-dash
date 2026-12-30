@@ -1,0 +1,520 @@
+/// The window, CLI modes (`--demo`, `--headless-render`, `--doctor`), and background collector.
+namespace homelab
+
+@derive(Copy, Eq)
+pub enum Msg { Select(Tab), Expand(u64), Filter(bool, u64), Scrub(Option<i64>), ScrubBy(i64) }
+
+@derive(Eq)
+pub struct Cli {
+    pub demo: bool = false
+    pub doctor: bool = false
+    pub init: bool = false
+    pub force: bool = false
+    pub daemon: bool = false
+    pub collect_once: bool = false
+    pub motion_trace: bool = false
+    pub inspect: bool = false
+    pub follow: Follow = .Auto
+    pub light: bool = false
+    pub reduced_motion: bool = false
+    pub help: bool = false
+    pub headless_out: str = ""
+    pub width: f32 = 1320.0
+    pub height: f32 = 860.0
+    pub scale: u64 = 1
+    pub tab: Tab = .Issues
+}
+
+fn parse_tab(s: str) -> Option<Tab> {
+    match s {
+        "issues" => .Some(.Issues)
+        "worktrees" => .Some(.Worktrees)
+        "services" => .Some(.Services)
+        "activity" => .Some(.Activity)
+        "automations" => .Some(.Automations)
+        _ => .None
+    }
+}
+
+pub fn parse_cli(args: Vec<str>) -> Result<Cli, str> {
+    let c = Cli {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" { c.help = true; i += 1; continue }
+        if a == "--demo" { c.demo = true; i += 1; continue }
+        if a == "--doctor" { c.doctor = true; i += 1; continue }
+        if a == "--init" { c.init = true; i += 1; continue }
+        if a == "--force" { c.force = true; i += 1; continue }
+        if a == "--daemon" { c.daemon = true; i += 1; continue }
+        if a == "--collect-once" { c.collect_once = true; i += 1; continue }
+        if a == "--motion-trace" { c.motion_trace = true; c.demo = true; i += 1; continue }
+        if a == "--inspect" { c.inspect = true; c.demo = true; i += 1; continue }
+        if a == "--omarchy-theme" { c.follow = .On; i += 1; continue }
+        if a == "--no-omarchy-theme" { c.follow = .Off; i += 1; continue }
+        if a == "--light" { c.light = true; i += 1; continue }
+        if a == "--reduced-motion" { c.reduced_motion = true; i += 1; continue }
+        if a == "--headless-render" {
+            if i + 1 >= args.len() { return .Err("--headless-render requires a PNG path or a folder") }
+            c.headless_out = args[i + 1].clone()
+            c.demo = true
+            i += 2; continue
+        }
+        if a == "--width" {
+            if i + 1 >= args.len() { return .Err("--width requires a pixel value") }
+            let n = std.num.parse_u64(args[i + 1]) catch { _ => return .Err("Invalid --width: ${args[i + 1]}") }
+            if n < 320 || n > 3840 { return .Err("--width must be between 320 and 3840") }
+            c.width = n.to_f32()
+            i += 2; continue
+        }
+        if a == "--height" {
+            if i + 1 >= args.len() { return .Err("--height requires a pixel value") }
+            let n = std.num.parse_u64(args[i + 1]) catch { _ => return .Err("Invalid --height: ${args[i + 1]}") }
+            if n < 240 || n > 2160 { return .Err("--height must be between 240 and 2160") }
+            c.height = n.to_f32()
+            i += 2; continue
+        }
+        if a == "--scale" {
+            if i + 1 >= args.len() { return .Err("--scale requires 1 or 2") }
+            let n = std.num.parse_u64(args[i + 1]) catch { _ => return .Err("Invalid --scale: ${args[i + 1]}") }
+            if n != 1 && n != 2 { return .Err("--scale must be 1 or 2") }
+            c.scale = n
+            i += 2; continue
+        }
+        if a == "--tab" {
+            if i + 1 >= args.len() { return .Err("--tab requires one of: issues, worktrees, services, activity, automations") }
+            let .Some(t) = parse_tab(args[i + 1]) else { return .Err("Unknown --tab: ${args[i + 1]}") }
+            c.tab = t
+            i += 2; continue
+        }
+        return .Err("Unknown argument: $a")
+    }
+    .Ok(move c)
+}
+
+fn usage() -> str {
+    let lines = [
+        "Usage: homelab-dash [OPTIONS]"
+        "  --demo                       Run with made-up readings (no SSH)"
+        "  --headless-render OUT        Render demo frames offscreen and exit. OUT.png is one frame;"
+        "                               a folder gets every tab, theme and width"
+        "  --motion-trace               Measure every movement at 120 Hz and exit"
+        "  --inspect                    Print rects and lint findings for the demo and exit"
+        "  --omarchy-theme              Follow Omarchy even with --demo or an opt-out file"
+        "  --no-omarchy-theme           Use the built-in colors"
+        "  --light                      Built-in colors: the light set"
+        "  --reduced-motion             Jump instead of moving (also read from the desktop setting)"
+        "  --width W --height H         Headless size in pt (default 1320x860)"
+        "  --scale 1|2                  Headless backing scale (default 1)"
+        "  --tab NAME                   First tab: issues|worktrees|services|activity|automations"
+        "  --init                       Write starter ~/.config/homelab-dash/config.toml"
+        "  --force                      Overwrite existing config when used with --init"
+        "  --daemon                     Run headless collector loop writing history.bin"
+        "  --collect-once               Collect one round, update history.bin, and exit"
+        "  --doctor                     Check local tools and SSH reachability"
+        "  -h, --help                   Show this help"
+    ]
+    let out = ""
+    for line in lines { out = if out == "" { line.clone() } else { "$out\n$line" } }
+    out
+}
+
+fn wall_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+fn lab_from_config(cfg: Config, now: i64, zone: i64, tab: Tab, palette: Palette) -> Lab {
+    Lab {
+        tab, palette
+        local_name: cfg.local_name.clone()
+        primary_name: if cfg.primary.name != "" { cfg.primary.name.clone() } else { cfg.primary.ssh_host.clone() }
+        second_name: if cfg.secondary.name != "" { cfg.secondary.name.clone() } else { cfg.secondary.ssh_host.clone() }
+        host: cfg.primary.ssh_host.clone()
+        second: cfg.secondary.ssh_host.clone()
+        every: cfg.interval_s
+        now, zone
+        has_k3s: cfg.primary.ssh_host != "" && cfg.primary.k3s
+        has_hermes: cfg.primary.ssh_host != "" && cfg.primary.hermes
+        has_local_services: cfg.local_system_units != "" || cfg.local_user_units != ""
+        has_server_services: cfg.primary.ssh_host != "" && (cfg.primary.system_units != "" || cfg.primary.user_units != "")
+        has_second_services: cfg.secondary.ssh_host != "" && (cfg.secondary.system_units != "" || cfg.secondary.user_units != "")
+        has_local_t3: cfg.local_t3
+        has_server_t3: cfg.primary.ssh_host != "" && cfg.primary.t3
+        has_second_t3: cfg.secondary.ssh_host != "" && cfg.secondary.t3
+        has_local_grove: cfg.local_grove
+        has_server_grove: cfg.primary.ssh_host != "" && cfg.primary.grove
+        has_second_grove: cfg.secondary.ssh_host != "" && cfg.secondary.grove
+        has_automations: cfg.automations
+    }
+}
+
+fn collect_into_lab(mut lab: Lab, cfg: Config, run_dir: str, scan: bool, now: i64) -> u64 needs { Collector, std.sys.Clock, std.sys.Process } {
+    let count = 0u64
+    match Collector.emit_round(cfg.primary.ssh_host, cfg.secondary.ssh_host, now, scan) {
+        .Some(rs) => {
+            for r in move rs {
+                lab.take(move r, now)
+                count += 1
+            }
+        }
+        .None => {
+            let arrived = collect_once_live(cfg, run_dir, scan)
+            for a in move arrived {
+                lab.take(move a.reading, a.at)
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Runs every check at once, hands each answer over the moment it arrives, then rests. Checks end
+/// within 8 seconds, so a dead machine delays nobody else and never the window.
+fn collect(move sink: std.sync.Sink<Arrived>, cfg: Config, run_dir: str) needs { Collector, std.sys.Clock, std.sys.Process } {
+    let open = true
+    let round = 0i64
+    let every = cfg.interval_s
+    let scan_every = std.num.max(1i64, GROVE_S / every)
+    while open {
+        let began = std.sys.Clock.now()
+        let scan = round % scan_every == 0
+        round += 1
+        let now = wall_s()
+        match Collector.emit_round(cfg.primary.ssh_host, cfg.secondary.ssh_host, now, scan) {
+            .Some(rs) => {
+                for r in move rs {
+                    let sent = sink.send(Arrived { reading: move r, at: now })
+                    if !(sent is .Ok(_)) { open = false; break }
+                }
+            }
+            .None => {
+                open = live_collect_config(cfg, mut sink, run_dir, scan)
+            }
+        }
+        let spent = (std.sys.Clock.now() - began).to_i64()
+        std.sys.Clock.sleep(std.time.nanos(std.num.max(every * 1_000_000_000 - spent, 1_000_000_000).to_u64()))
+    }
+    std.sync.Sink.release(move sink)
+}
+
+fn say(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$s\n")
+}
+
+fn set_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    let _ = sh.font(FACE_TEXT, TEXT_FAMILY, 0u8)
+    let _ = sh.font(FACE_STRONG, TEXT_FAMILY, 2u8)
+}
+
+/// One settled demo frame, drawn with the real fonts and GPU, then checked and saved.
+fn render_frame(lab: Lab, w: f32, h: f32, scale: u64, path: str) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let backing = if scale == 2 { ui.BackingScale.Retina2x } else { ui.BackingScale.Scale1x }
+    let theme = lab.palette.theme()
+    let sh = ui.Window.open(w, h, "Home lab", theme, ui.SurfaceMode.Headless { scale: backing })
+    defer sh.close()
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("homelab-dash: failed to open headless GPU surface")
+        return false
+    }
+    set_fonts(mut sh)
+    let scene = ui.Scene.new<Msg>(w, h)
+    scene.prefer(.Instant)
+    let _ = scene.step_host_with(lab, mut sh, draw)
+    scene.invalidate()
+    let kind = scene.step_host_with(lab, mut sh, draw)
+    let _ = sh.present_offscreen(mut scene, kind, true)
+    if !sh.screenshot(path) {
+        std.sys.Stdio.eprintln("homelab-dash: failed to write $path")
+        return false
+    }
+    // The same gates as the tests, with real glyph widths and the pixels that were drawn.
+    let px = sh.pixel_size()
+    let pixels: Vec<u8> = Vec.filled(px.w.to_u64() * px.h.to_u64() * 4, 0u8)
+    let _ = sh.read_pixels(mut pixels)
+    let found = lint_frame(scene, theme)
+    ui.lint_contrast_pixels(scene, pixels.view_of(), ui.PixelGrid { width: px.w, height: px.h, px_per_pt: scale.to_f32() }, ui.ContrastConfig { theme }, mut found)
+    // Picking a moment swaps words and faces, so only the real fonts can show that nothing moves.
+    let ids = landmarks().map { x => x.1 }
+    let before = ui.snapshot_rects(scene, ids)
+    let picked = lab.clone()
+    picked.scrub = .Some(6)
+    scene.invalidate()
+    let _ = scene.step_host_with(picked, mut sh, draw)
+    ui.lint_layout_invariance(before, ui.snapshot_rects(scene, ids), 0.01, mut found)
+    // At scale 1 a line that starts between two pixels loses the bottom of its letters. At 2 it does not.
+    let cut = ""
+    let lines = 0u64
+    for t in sh.core.fb.runs {
+        let y = std.simd.f32x4.to_array(t.rect)[1]
+        if scale == 1 && (y - y.round()).abs() > 0.01 { lines += 1; cut = "$cut\n  $path half_pixel_text at ${std.simd.f32x4.to_array(t.rect)[0]},$y" }
+    }
+    say("$path ${px.w}x${px.h}px, ${found.len() + lines} findings${describe(path, found)}$cut")
+    found.len() + lines == 0
+}
+
+fn run_headless_render(cli: Cli, host: str, second: str, now: i64, zone: i64, palette: Palette) -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Fs } {
+    let lab = demo_lab(host, second, now, zone)
+    lab.tab = cli.tab
+    lab.palette = palette
+    if cli.headless_out.ends_with(".png") {
+        return if render_frame(lab, cli.width, cli.height, cli.scale, cli.headless_out) { 0 } else { 2 }
+    }
+    let made: Option<()> = try std.sys.Fs.make_dir_all(cli.headless_out)
+    if made is .None {
+        std.sys.Stdio.eprintln("homelab-dash: cannot create ${cli.headless_out}")
+        return 2
+    }
+    let ok = true
+    let names = ["issues", "worktrees", "services", "activity", "automations"]
+    let looks = [("dark", Palette.builtin(false)), ("light", Palette.builtin(true)), ("synced", palette)]
+    for (look, colors) in looks {
+        if look == "synced" && (colors == looks[0].1 || colors == looks[1].1) { continue }
+        lab.palette = colors
+        for name in names {
+            lab.tab = parse_tab(name) ?? .Issues
+            for w in [420.0f32, 800.0, 1320.0] {
+                if !render_frame(lab, w, cli.height, cli.scale, "${cli.headless_out}/$look-$name-${w.to_u64()}.png") { ok = false }
+            }
+        }
+    }
+    if ok { 0 } else { 2 }
+}
+
+/// The desktop's own switch for animations. No answer means motion is welcome.
+fn wants_reduced_motion() -> bool needs { std.sys.Process } {
+    let ask = std.sys.command("gsettings")
+    for a in ["get", "org.gnome.desktop.interface", "enable-animations"] { ask.args.push(a.clone()) }
+    ask.timeout_ns = 500_000_000
+    let said: Option<std.sys.Output> = try std.sys.Process.run(ask)
+    said is .Some(o) && o.stdout.trim() == "false"
+}
+
+/// How old what is on screen may get when no reading arrives: running times and "late" follow the clock.
+const REFRESH_S: i64 = 10
+
+const SAVE_EVERY_S: i64 = 30
+
+fn run_window(cli: Cli, cfg: Config, hist_path: str, run_dir: str, zone: i64, paths: ThemePaths) -> u8 needs { Collector, ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let now = wall_s()
+    let palette = load_palette(paths, cli.follow, cli.demo, cli.light)
+    let lab = if cli.demo {
+        let d = demo_lab(cfg.primary.ssh_host, cfg.secondary.ssh_host, now, zone)
+        d.tab = cli.tab
+        d.palette = palette
+        d
+    } else {
+        let l = lab_from_config(cfg, now, zone, cli.tab, palette)
+        let disk = load_history(hist_path, l.history_keys(), now)
+        merge_history(mut l.history, disk, now, l.every)
+        l
+    }
+    let motion_pref = if cli.reduced_motion || wants_reduced_motion() { ui.MotionPref.Reduced } else { ui.MotionPref.Full }
+    let inbox: std.sync.Channel<Arrived> = std.sync.Channel.new(64)
+    scope {
+        let worker = fork { collect(inbox.sink(), cfg, run_dir) }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        r.font(FACE_TEXT, TEXT_FAMILY, 0u8)
+        r.font(FACE_STRONG, TEXT_FAMILY, 2u8)
+        // The loop wakes to look for readings and a new theme, and draws only when one came.
+        r.set_idle_wait_ms(100)
+        let looked = now
+        let saved_at = now
+        let dirty = false
+        let missed = 0u64
+        let theme_stamp = stat_theme(paths)
+        while r.next(
+            mut lab,
+            { l, mut sh =>
+                let spec = ui.app.WindowSpec.standard(1320.0, 860.0)
+                sh.window_with(ui.app.MAIN, "Home lab", ui.app.WindowSpec { theme: l.palette.theme(), motion: motion_pref, ..spec })
+            },
+            { _w, l, mut v => draw(l, mut v) },
+            { mut l, move m, mut _c => l.apply(m) },
+        ) {
+            let came = false
+            while inbox.len() > 0 {
+                let a = inbox.recv() ?? break
+                lab.take(move a.reading, a.at)
+                came = true
+                dirty = true
+            }
+            let at = wall_s()
+            if at != looked {
+                looked = at
+                let stamp = stat_theme(paths)
+                if stamp != theme_stamp || missed > 0 {
+                    let p = load_palette(paths, cli.follow, cli.demo, cli.light)
+                    // A theme switch replaces the file, so one failed read is not a new theme.
+                    if p == lab.palette {
+                        missed = 0
+                        theme_stamp = stamp
+                    } else if p == Palette.builtin(cli.light) && missed < 2 {
+                        missed += 1
+                    } else {
+                        lab.palette = p
+                        missed = 0
+                        theme_stamp = stamp
+                        came = true
+                    }
+                }
+            }
+            if dirty && !cli.demo && at - saved_at >= SAVE_EVERY_S {
+                let _ = merge_and_save_history(hist_path, lab.history_keys(), mut lab.history, at, lab.every)
+                saved_at = at
+                dirty = false
+            }
+            if came || at - lab.now >= REFRESH_S {
+                lab.now = at
+                r.invalidate_all()
+            }
+            r.set_idle_wait_ms(if lab.waiting() { 100 } else { 500 })
+        }
+        r.close()
+        // A check may be mid-flight; it only reads, so leave without waiting for it.
+        std.sys.Process.exit(0)
+        std.tasks.Task.cancel(move worker)
+    }
+    std.sync.Channel.release(move inbox)
+    0
+}
+
+/// What a control does. Pure, so the tests drive the same code as the window.
+pub fn Lab.apply(mut l: Lab, m: Msg) {
+    match m {
+        .Select(tab) => { l.tab = tab; l.scrub = .None }
+        .Expand(i) => l.expanded[i] = !l.expanded[i]
+        .Filter(machine, index) => if machine { l.machine_filter = index } else { l.job_filter = index }
+        .Scrub(at) => l.scrub = if l.newest() == 0 { .None } else { at }
+        .ScrubBy(rounds) => l.step_scrub(rounds)
+    }
+}
+
+fn start_mode(cli: Cli) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Collector } {
+    if cli.help {
+        say(usage())
+        return 0
+    }
+    if cli.motion_trace {
+        let (ok, _checks, summary) = run_motion_trace()
+        say(summary)
+        return if ok { 0 } else { 1 }
+    }
+    let run_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config_home = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    let state_home = std.sys.Env.var("XDG_STATE_HOME") ?? "$home/.local/state"
+    if cli.init {
+        let path = config_path(config_home)
+        match init_config(path, cli.force) {
+            .Ok(msg) => {
+                say(msg)
+                say("Next steps:")
+                say("  1. Edit $path")
+                say("  2. Run homelab-dash --doctor")
+                say("  3. Launch homelab-dash")
+                return 0
+            }
+            .Err(why) => {
+                std.sys.Stdio.eprintln("homelab-dash: $why")
+                return 2
+            }
+        }
+    }
+    let cfg = if cli.demo { Config.demo() } else { load_config(config_path(config_home), std.sys.Env.var("HOMELAB_HOST"), std.sys.Env.var("HOMELAB_SECOND")) }
+    let hist_path = if cli.demo { "$state_home/homelab-dash/history-demo.bin" } else { history_path(state_home) }
+    if cli.doctor {
+        let (ok, report) = doctor_report_cfg(cfg, run_dir)
+        say(report)
+        return if ok { 0 } else { 1 }
+    }
+    let paths = ThemePaths.of(config_home, state_home)
+    let zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    if cli.collect_once {
+        let now = wall_s()
+        let lab = lab_from_config(cfg, now, zone, .Issues, Palette.builtin(false))
+        let disk = load_history(hist_path, lab.history_keys(), now)
+        merge_history(mut lab.history, disk, now, lab.every)
+        let count = if cli.demo {
+            collect_into_lab(mut lab, cfg, run_dir, false, now)
+        } else {
+            let arrived = daemon_collect_metrics(cfg, run_dir, true)
+            let n = arrived.len()
+            for a in move arrived { lab.take(move a.reading, a.at) }
+            n
+        }
+        let end = wall_s()
+        lab.now = end
+        if merge_and_save_history(hist_path, lab.history_keys(), mut lab.history, end, lab.every) {
+            say("homelab-dash: collected $count readings and saved history to $hist_path")
+            return 0
+        }
+        std.sys.Stdio.eprintln("homelab-dash: collected $count readings but failed to save $hist_path")
+        return 1
+    }
+    if cli.daemon {
+        let now = wall_s()
+        let lab = lab_from_config(cfg, now, zone, .Issues, Palette.builtin(false))
+        let disk = load_history(hist_path, lab.history_keys(), now)
+        merge_history(mut lab.history, disk, now, lab.every)
+        let saved_at = now
+        let dirty = false
+        say("homelab-dash: collector daemon started (interval ${cfg.interval_s}s, history $hist_path)")
+        while true {
+            let began = std.sys.Clock.now()
+            let t = wall_s()
+            if cli.demo {
+                let _ = collect_into_lab(mut lab, cfg, run_dir, false, t)
+                let end = wall_s()
+                lab.now = end
+                let _ = merge_and_save_history(hist_path, lab.history_keys(), mut lab.history, end, lab.every)
+            } else {
+                let arrived = daemon_collect_metrics(cfg, run_dir, false)
+                for a in move arrived {
+                    lab.take(move a.reading, a.at)
+                    dirty = true
+                }
+                let end = wall_s()
+                lab.now = end
+                if dirty && end - saved_at >= SAVE_EVERY_S {
+                    let _ = merge_and_save_history(hist_path, lab.history_keys(), mut lab.history, end, lab.every)
+                    saved_at = end
+                    dirty = false
+                }
+            }
+            let spent = (std.sys.Clock.now() - began).to_i64()
+            std.sys.Clock.sleep(std.time.nanos(std.num.max(cfg.interval_s * 1_000_000_000 - spent, 1_000_000_000).to_u64()))
+        }
+        return 0
+    }
+    if cli.headless_out != "" {
+        return run_headless_render(cli, cfg.primary.ssh_host, cfg.secondary.ssh_host, wall_s(), zone, load_palette(paths, cli.follow, cli.demo, cli.light))
+    }
+    if cli.inspect {
+        let (ok, report) = inspect_report(demo_lab(cfg.primary.ssh_host, cfg.secondary.ssh_host, DEMO_NOW), load_palette(paths, cli.follow, cli.demo, cli.light), cli.width, cli.height, cli.tab)
+        say(report)
+        return if ok { 0 } else { 1 }
+    }
+    run_window(cli, cfg, hist_path, run_dir, zone, paths)
+}
+
+/// `HOMELAB_HOST` and `HOMELAB_SECOND` name other ssh hosts than the usual ones.
+pub fn main() -> u8 {
+    let args = provide { std.sys.SystemEnv } { std.os.args() }
+    let cli = match parse_cli(args) {
+        .Ok(c) => move c
+        .Err(why) => {
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln("homelab-dash: $why")
+                std.sys.Stdio.eprintln(usage())
+            }
+            return 2
+        }
+    }
+    if cli.demo {
+        provide { ui.WindowHost, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks, Collector.Demo } {
+            start_mode(cli)
+        }
+    } else {
+        provide { ui.WindowHost, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks, Collector.Live } {
+            start_mode(cli)
+        }
+    }
+}

@@ -1,0 +1,224 @@
+/// Every size, face, motion token and color the views use. Views name a role, never a value.
+namespace homelab
+
+// Spacing: one 4 pt rhythm.
+pub const GAP_XS: f32 = 4.0
+pub const GAP_S: f32 = 8.0
+pub const GAP_M: f32 = 12.0
+pub const GAP_L: f32 = 16.0
+pub const GAP_XL: f32 = 24.0
+pub const EDGE_NARROW: f32 = 16.0
+pub const EDGE_WIDE: f32 = 28.0
+pub const PAGE_MAX: f32 = 1600.0
+pub const BOTTOM_PAD: f32 = 16.0
+
+// Corners: a control sits CONTROL_INSET inside its panel, so its radius is what is left.
+pub const PANEL_RADIUS: f32 = 12.0
+pub const CONTROL_RADIUS: f32 = 6.0
+pub const PANEL_PAD: f32 = 20.0
+pub const HAIRLINE: f32 = 1.0
+
+// Breakpoints, in points of window width.
+pub const WIDE_FROM: f32 = 1160.0
+pub const TABLE_FROM: f32 = 1040.0
+pub const SMALL_BELOW: f32 = 600.0
+
+// The board's fixed columns. The plot takes the rest, and every machine shares the same edges.
+pub const COL_IDENT: f32 = 204.0
+pub const COL_CPU: f32 = 124.0
+pub const COL_RAM: f32 = 116.0
+pub const COL_STORE: f32 = 324.0
+pub const COL_READOUT: f32 = 76.0
+pub const COL_FREE: f32 = 60.0
+pub const COL_PERCENT: f32 = 36.0
+pub const COL_MOUNT: f32 = 100.0
+/// Centers a T_SMALL line in a link HIT_MIN tall.
+pub const LINK_PAD: f32 = 6.0
+/// Characters of a mount point that fit COL_MOUNT; a longer one loses its middle.
+pub const MOUNT_CHARS: u64 = 13
+/// The column names keep one height, whichever face the time label uses.
+pub const HEAD_H: f32 = 21.0
+/// A plot this wide has room for its scale beside "1h ago".
+pub const PLOT_NOTE_FROM: f32 = 300.0
+pub const PLOT_H: f32 = 104.0
+pub const PLOT_H_SMALL: f32 = 56.0
+pub const PLOT_MIN: f32 = 80.0
+/// One line of T_BODY or T_SMALL numbers.
+pub const LINE: f32 = 17.0
+pub const BAR_H: f32 = 5.0
+pub const STORE_ROW: f32 = 21.0
+pub const MARK: f32 = 12.0
+pub const HIT_MIN: f32 = 28.0
+pub const UNDERLINE: f32 = 2.0
+
+// Table columns of the schedule list.
+pub const COL_STATUS: f32 = 116.0
+pub const COL_HOST: f32 = 80.0
+pub const COL_SOURCE: f32 = 86.0
+pub const COL_CADENCE: f32 = 150.0
+pub const COL_WHEN: f32 = 116.0
+pub const COL_LEVEL: f32 = 76.0
+pub const COL_ISSUE_HOST: f32 = 136.0
+
+// Type.
+pub const FACE_TEXT: u8 = ui.FACE_USER
+pub const FACE_STRONG: u8 = ui.FACE_USER + 1
+pub const FACE_NUM: u8 = ui.FACE_TABULAR_MONO
+pub const T_TITLE: f32 = 24.0
+pub const T_READOUT: f32 = 26.0
+pub const T_READOUT_SMALL: f32 = 22.0
+pub const T_NAME: f32 = 16.0
+pub const T_BODY: f32 = 13.0
+pub const T_SMALL: f32 = 12.0
+
+/// Families tried for the two text faces. A missing one falls back to the system sans.
+pub const TEXT_FAMILY: str = "Adwaita Sans"
+
+// Motion. A spring is within 1% of its end at about 1.06 times its duration.
+priv const DATA_SPRING: motion.Spring = motion.Spring { duration: 0.36, bounce: 0.0 }
+/// Meters and the plot's time axis.
+pub const DATA: motion.Token = motion.Token { enter: DATA_SPRING, exit: DATA_SPRING }
+/// Machines and panels that make room for an opened one.
+pub const PANE: motion.Spring = motion.Spring { duration: 0.24, bounce: 0.0 }
+/// Content that appears in place.
+pub const APPEAR: motion.Spring = motion.Spring { duration: 0.16, bounce: 0.0 }
+
+/// Opaque color roles. `derive` guarantees the contrast of every ink on every surface.
+@derive(Copy, Eq, Show)
+pub struct Palette {
+    pub light: bool
+    // Surfaces, from the page up.
+    pub page: u32, pub panel: u32, pub hover: u32, pub raised: u32, pub pressed: u32
+    pub line: u32, pub track: u32
+    pub text: u32, pub muted: u32
+    // Series, then states.
+    pub cpu: u32, pub cpu_fill: u32, pub ram: u32
+    pub good: u32, pub warn: u32, pub bad: u32
+    /// A healthy disk: the CPU hue, calmed toward grey so it never competes with a warning.
+    pub store: u32
+}
+
+/// The few colors a theme names. Everything else follows from them.
+@derive(Copy, Eq)
+pub struct Seed {
+    pub light: Option<bool> = .None
+    pub bg: Option<u32> = .None, pub page: Option<u32> = .None, pub text: Option<u32> = .None
+    pub accent: Option<u32> = .None
+    pub green: Option<u32> = .None, pub yellow: Option<u32> = .None, pub red: Option<u32> = .None
+    pub blue: Option<u32> = .None, pub magenta: Option<u32> = .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Seed.dark() -> Seed {
+    Seed {
+        light: .Some(false), bg: .Some(0x1b1f1e), page: .Some(0x131615), text: .Some(0xe6ebe8)
+        green: .Some(0x7fc79a), yellow: .Some(0xe8b04a), red: .Some(0xf2786b)
+        blue: .Some(0x6fc3d6), magenta: .Some(0xd59bc0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Seed.day() -> Seed {
+    Seed {
+        light: .Some(true), bg: .Some(0xfbfcfb), page: .Some(0xe9edeb), text: .Some(0x1a201e)
+        green: .Some(0x1f7a45), yellow: .Some(0x8a5a00), red: .Some(0xb3372b)
+        blue: .Some(0x0d6f86), magenta: .Some(0x93407a)
+    }
+}
+
+/// `over` where it names a color, `base` elsewhere.
+@budget(max_heap_allocs: 0)
+pub fn Seed.over(over: Seed, base: Seed) -> Seed {
+    Seed {
+        light: if over.light is .None { base.light } else { over.light }
+        bg: if over.bg is .None { base.bg } else { over.bg }
+        page: if over.page is .None { base.page } else { over.page }
+        text: if over.text is .None { base.text } else { over.text }
+        accent: if over.accent is .None { base.accent } else { over.accent }
+        green: if over.green is .None { base.green } else { over.green }
+        yellow: if over.yellow is .None { base.yellow } else { over.yellow }
+        red: if over.red is .None { base.red } else { over.red }
+        blue: if over.blue is .None { base.blue } else { over.blue }
+        magenta: if over.magenta is .None { base.magenta } else { over.magenta }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+/// `t` of 255 parts `b` over `a`, in encoded sRGB.
+@budget(max_heap_allocs: 0)
+pub fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let inv = 255u32 - t
+    let r = (((a >> 16) & 0xff) * inv + ((b >> 16) & 0xff) * t) / 255
+    let g = (((a >> 8) & 0xff) * inv + ((b >> 8) & 0xff) * t) / 255
+    let bl = ((a & 0xff) * inv + (b & 0xff) * t) / 255
+    (r << 16) | (g << 8) | bl
+}
+
+@budget(max_heap_allocs: 0)
+fn luminance(rgb: u32) -> f32 {
+    let c = ink(rgb)
+    c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722
+}
+
+/// WCAG 2.1 contrast ratio.
+@budget(max_heap_allocs: 0)
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let (x, y) = (luminance(a), luminance(b))
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+/// `rgb`, moved toward white or black only as far as it takes to read at 4.5:1 on `surface`.
+@budget(max_heap_allocs: 0)
+pub fn readable(rgb: u32, surface: u32) -> u32 {
+    let end = if contrast(0xffffff, surface) >= contrast(0x000000, surface) { 0xffffffu32 } else { 0x000000u32 }
+    for step in 0..33 {
+        let c = mix(rgb, end, std.num.min(step * 8, 255u64).to_u32())
+        if contrast(c, surface) >= 4.6 { return c }
+    }
+    end
+}
+
+/// The whole palette from a seed that names at least a background and a text color.
+@budget(max_heap_allocs: 0)
+pub fn derive(s: Seed) -> Option<Palette> {
+    let .Some(panel) = s.bg else { return .None }
+    let .Some(raw_text) = s.text else { return .None }
+    if contrast(raw_text, panel) < 3.0 { return .None }
+    let light = s.light ?? (luminance(panel) > 0.18)
+    let pressed = mix(panel, raw_text, 34)
+    let page = s.page ?? mix(panel, 0x000000, if light { 14 } else { 64 })
+    // Every ink must read on the page and on a pressed control, the two ends of the surfaces.
+    let worst = if contrast(raw_text, page) < contrast(raw_text, pressed) { page } else { pressed }
+    let text = readable(raw_text, worst)
+    let blue = readable(s.blue ?? s.accent ?? text, worst)
+    let muted = readable(mix(text, panel, 92), worst)
+    let track = mix(panel, raw_text, 44)
+    .Some(Palette {
+        light, page, panel, pressed
+        hover: mix(panel, raw_text, 14), raised: mix(panel, raw_text, 26)
+        line: mix(panel, raw_text, 34), track
+        text, muted
+        cpu: blue, cpu_fill: mix(panel, blue, 56), ram: readable(s.magenta ?? s.accent ?? text, worst)
+        good: readable(s.green ?? s.accent ?? text, worst)
+        warn: readable(s.yellow ?? text, worst), bad: readable(s.red ?? text, worst)
+        store: readable(mix(blue, muted, 96), track)
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Palette.builtin(light: bool) -> Palette {
+    // The built-in seeds always derive; the tests hold them to that.
+    derive(if light { Seed.day() } else { Seed.dark() }) ?? Palette { light, page: 0, panel: 0, hover: 0, raised: 0, pressed: 0, line: 0, track: 0, text: 0xffffff, muted: 0xffffff, cpu: 0xffffff, cpu_fill: 0, ram: 0xffffff, good: 0xffffff, warn: 0xffffff, bad: 0xffffff, store: 0xffffff }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Palette.theme(p: Palette) -> ui.tokens.Theme { if p.light { .Light } else { .Dark } }
+
+/// Status and series colors belong to live readings. An old one is grey, so green never means "was fine".
+@budget(max_heap_allocs: 0)
+pub fn hue(p: Palette, live: bool, rgb: u32) -> u32 { if live { rgb } else { p.muted } }
+
+@budget(max_heap_allocs: 0)
+pub fn level_ink(p: Palette, l: Level) -> u32 { match l { .Good => p.good, .Warn => p.warn, .Bad => p.bad } }

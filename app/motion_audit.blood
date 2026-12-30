@@ -1,0 +1,280 @@
+/// `--motion-trace`: what the encoded frame does at 120 Hz, one line per rule.
+/// M1 budget: 99% of the way in time, and a tab switch in one frame. M2 overshoot: no reversal, no step past
+/// the end. M3 drift: text keeps its distance to its surface. M4 interruption: a retarget at 30% and 70%
+/// neither jumps nor turns back. M5 pops: opacity never steps by more than 0.15, and nothing lingers.
+namespace homelab
+
+const FRAME_NS: u64 = 8_333_333
+const FRAME_MS: f32 = 8.333333
+const BUDGET_DATA_MS: f32 = 425.0
+const BUDGET_PANE_MS: f32 = 300.0
+const BUDGET_APPEAR_MS: f32 = 215.0
+const MAX_DRIFT: f32 = 0.01
+const MAX_FADE_STEP: f32 = 0.15
+const LAST_FRAME: u64 = 120
+
+pub struct Check { pub rule: str, pub what: str, pub measured: f32, pub limit: f32, pub ok: bool }
+
+/// What one animated value did, sampled once per frame from its start pose.
+@derive(Copy)
+pub struct Trace { pub t99: u64, pub reversals: u64, pub max_step: f32, pub past_end: f32 }
+
+/// `t99` is the first frame after which the value stays within 1% of its travel from the end.
+pub fn trace(xs: Vec<f32>) -> Trace {
+    let n = xs.len()
+    let out = Trace { t99: 0, reversals: 0, max_step: 0.0, past_end: 0.0 }
+    if n < 2 { return out }
+    let end = xs[n - 1]
+    let travel = end - xs[0]
+    let way: f32 = if travel < 0.0 { -1.0 } else { 1.0 }
+    let dir: f32 = 0.0
+    for i in 1..n {
+        let d = xs[i] - xs[i - 1]
+        out.max_step = std.num.max(out.max_step, d.abs())
+        out.past_end = std.num.max(out.past_end, (xs[i] - end) * way)
+        if d.abs() > 0.01 {
+            if dir * d < 0.0 { out.reversals += 1 }
+            dir = d
+        }
+        if (xs[i - 1] - end).abs() > travel.abs() * 0.01 { out.t99 = i }
+    }
+    out
+}
+
+/// A window without a GPU, stepped by hand.
+pub struct Rig { pub scene: ui.Scene<Msg>, pub sh: ui.Window, pub lab: Lab, pub t: u64 = 1_000_000_000, pub gpu_errors: u64 = 0, pub restless: u64 = 0, pub limit: u64 = 0 }
+
+pub fn Rig.new(move lab: Lab, w: f32, h: f32, limit: u64 = LAST_FRAME) -> Rig {
+    let scene = ui.Scene.new<Msg>(w, h)
+    scene.set_display_hz(120.0, 120.0)
+    let sh = ui.Window.headless(lab.palette.theme())
+    let r = Rig { scene: move scene, sh: move sh, lab: move lab, limit }
+    let _ = r.frame()
+    r.settle()
+    r
+}
+
+pub fn on_msg(mut l: Lab, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { l.apply(m); c }
+
+pub fn Rig.frame(mut r: Rig) -> ui.engine.FrameKind {
+    r.t += FRAME_NS
+    r.scene.input_with(mut r.lab, ui.Input.Tick { now_ns: r.t }, draw, on_msg)
+    let kind = r.scene.step_with(r.lab, mut r.sh, ui.OutlineText {}, draw)
+    if !(r.sh.core.gpu.error is .None) { r.gpu_errors += 1 }
+    kind
+}
+
+/// Runs until nothing moves, or counts a scene that never came to rest.
+pub fn Rig.settle(mut r: Rig) {
+    for _ in 0..r.limit { let _ = r.frame(); if !r.scene.wants_frame_now() { return } }
+    r.restless += 1
+}
+
+pub fn Rig.send(mut r: Rig, m: Msg) { r.lab.apply(m); r.scene.invalidate() }
+
+/// Records `see` now and after every frame until the scene rests, or counts that it never did.
+fn Rig.watch(mut r: Rig, see: |Rig| -> f32) -> Vec<f32> {
+    let xs: Vec<f32> = [see(r)]
+    for _ in 0..r.limit {
+        let _ = r.frame()
+        xs.push(see(r))
+        if !r.scene.wants_frame_now() { return xs }
+    }
+    r.restless += 1
+    xs
+}
+
+/// The drawn text run that starts with `text`: its x, y and opacity as presented.
+pub fn Rig.run(r: Rig, text: str) -> Option<(f32, f32, f32)> {
+    let bytes = r.scene.slab.v.decl.bytes.view_of()
+    for t in r.sh.core.fb.runs {
+        let from = t.byte_off.to_u64()
+        if t.byte_len.to_u64() < text.len() || from + text.len() > bytes.len { continue }
+        if (std.bytes.to_str(bytes[from..from + text.len()]) ?? "") != text { continue }
+        let at = std.simd.f32x4.to_array(t.rect)
+        let shift = std.simd.f32x2.to_array(t.shift)
+        return .Some((at[0] + shift[0], at[1] + shift[1], t.rgba[3].to_f32() / 255.0))
+    }
+    .None
+}
+
+/// Drawn width of the server's first disk meter: the narrower of the quads that start at its left edge.
+fn Rig.meter(r: Rig) -> f32 {
+    let disk = board_id().child("lane").index(1).child("body").child("store").child("disk").index(0)
+    let .Some(bar) = r.scene.rect_of(disk.child("bar")) else { return 0.0 }
+    let fill = bar.w
+    for q in r.sh.core.fb.quads {
+        let a = std.simd.f32x4.to_array(q.rect)
+        if (a[0] - bar.x).abs() < 0.1 && (a[1] - bar.y).abs() < 0.1 && a[3] <= BAR_H + 0.1 { fill = std.num.min(fill, a[2]) }
+    }
+    fill
+}
+
+/// Where the plot's tallest CPU point is drawn: one reading, followed as the time axis slides.
+fn Rig.peak_x(r: Rig) -> f32 {
+    let best = ui.Rect.new(0.0, 100000.0, 0.0, 0.0)
+    let .Some(lane) = r.scene.rect_of(board_id().child("lane").index(1)) else { return 0.0 }
+    let .Some(box) = r.scene.rect_of(board_id().child("lane").index(1).child("body").child("plot")) else { return 0.0 }
+    let cpu = ink(r.lab.palette.cpu)
+    for s in r.sh.core.fb.strokes {
+        let c = std.simd.f32x4.to_array(s.ctrl)
+        let e = std.simd.f32x4.to_array(s.end_w)
+        let k = std.simd.f16x4.to_array(s.ink)
+        if (k[0].to_f32() - cpu.r).abs() > 0.002 || (k[1].to_f32() - cpu.g).abs() > 0.002 || e[0] - c[0] < 1.0 || c[1] < lane.y || c[1] > lane.y + lane.h || c[0] < box.x { continue }
+        if e[1] < best.y { best = ui.Rect.new(e[0], e[1], 0.0, 0.0) }
+    }
+    best.x
+}
+
+fn within(rule: str, what: str, measured: f32, limit: f32) -> Check { Check { rule: rule.clone(), what: what.clone(), measured, limit, ok: measured <= limit } }
+
+/// M1 and M2 for one movement. It must also really move: a value that jumps passes nothing.
+fn judge(mut out: Vec<Check>, what: str, xs: Vec<f32>, budget_ms: f32) {
+    let t = trace(xs)
+    let travel = (xs[xs.len() - 1] - xs[0]).abs()
+    out.push(within("M1 budget", "$what, ms to 99%", t.t99.to_f32() * FRAME_MS, budget_ms))
+    out.push(Check { rule: "M1 moves", what: "$what, largest step as a share of the way", measured: t.max_step / std.num.max(travel, 0.001), limit: 0.25, ok: travel > 1.0 && t.max_step < travel * 0.25 })
+    out.push(within("M2 overshoot", "$what, reversals", t.reversals.to_f32(), 0.0))
+    out.push(within("M2 overshoot", "$what, pt past the end", t.past_end, 0.05))
+}
+
+/// Largest change of speed between two frames, as a share of the way: a jump shows here, a spring does not.
+fn jerk(xs: Vec<f32>, from: u64) -> f32 {
+    let worst = 0.0f32
+    for i in std.num.max(from, 2u64)..std.num.min(from + 3, xs.len()) { worst = std.num.max(worst, ((xs[i] - xs[i - 1]) - (xs[i - 1] - xs[i - 2])).abs()) }
+    worst
+}
+
+fn demo_rig(w: f32, limit: u64) -> Rig { Rig.new(demo_lab("server-1", "server-2", DEMO_NOW), w, 1400.0, limit) }
+
+/// The next round of readings: the server's disk fills up and every plot gets one more sample.
+fn next_round(mut r: Rig, used_gb: u64) {
+    let at = r.lab.newest() + EVERY_S
+    r.lab.now = at
+    for reading in move demo_readings("server-1", "server-2", at) { r.lab.take(move reading, at) }
+    if r.lab.server.data is .Some(old) {
+        let m = old.clone()
+        let total = m.disks[0].used + m.disks[0].free
+        m.disks[0].used = used_gb * 1024 * 1024 * 1024
+        m.disks[0].free = total - m.disks[0].used
+        r.lab.server.data = .Some(move m)
+    }
+    r.scene.invalidate()
+}
+
+const LANE_BELOW: str = "server-2"
+
+fn lane_y(r: Rig) -> f32 { if r.run(LANE_BELOW) is .Some(at) { at.1 } else { 0.0 } }
+
+/// Distance from the lower machine's name to that machine's own surface.
+fn lane_offset(r: Rig) -> f32 {
+    let .Some(s) = r.scene.rect_of(board_id().child("lane").index(2)) else { return 0.0 }
+    lane_y(r) - s.y
+}
+
+/// `limit` is how many frames a movement may take before it counts as never ending.
+pub fn run_motion_trace(limit: u64 = LAST_FRAME) -> (bool, Vec<Check>, str) {
+    let out: Vec<Check> = []
+
+    // Data: a meter grows and the shared time axis slides by one round.
+    let r = demo_rig(1320.0, limit)
+    next_round(mut r, 430)
+    let peaks: Vec<f32> = [r.peak_x()]
+    let meters = r.watch { x => { peaks.push(x.peak_x()); x.meter() } }
+    judge(mut out, "disk meter", meters, BUDGET_DATA_MS)
+    judge(mut out, "time axis", peaks, BUDGET_DATA_MS)
+
+    // A young axis still grows: with every reading the whole past draws together.
+    let y = demo_rig(1320.0, limit)
+    for i in 0..3 {
+        let h = y.lab.history[i].samples
+        y.lab.history[i].samples = [h[h.len() - 4], h[h.len() - 3], h[h.len() - 2], h[h.len() - 1]]
+    }
+    y.lab.history[1].samples[2].cpu = 99
+    y.scene.invalidate()
+    y.settle()
+    let _ = y.frame()
+    next_round(mut y, 430)
+    let grown: Vec<f32> = [y.peak_x()]
+    let _ = y.watch { x => { grown.push(x.peak_x()); 0.0 } }
+    judge(mut out, "growing time axis", grown, BUDGET_DATA_MS)
+
+    // Pane: opening one machine on a narrow window moves the ones below it.
+    let n = demo_rig(420.0, limit)
+    let rest = lane_offset(n)
+    n.send(.Expand(1))
+    let drift = 0.0f32
+    let opened = n.watch { x => { drift = std.num.max(drift, (lane_offset(x) - rest).abs()); lane_y(x) } }
+    judge(mut out, "machine below an opened one", opened, BUDGET_PANE_MS)
+    out.push(within("M3 drift", "machine name against its surface, pt", drift, MAX_DRIFT))
+    let open_t99 = trace(opened).t99
+    n.send(.Expand(1))
+    let closed = n.watch { x => lane_y(x) }
+    judge(mut out, "machine below a closed one", closed, BUDGET_PANE_MS)
+    out.push(within("M1 exit", "closing takes no longer than opening, frames over", trace(closed).t99.to_f32() - open_t99.to_f32(), 0.0))
+
+    // Interruption: close again on the way.
+    let travel = (opened[opened.len() - 1] - opened[0]).abs()
+    let natural = jerk(opened, 2)
+    for percent in [30u64, 70] {
+        n.settle()
+        n.send(.Expand(1))
+        let ys: Vec<f32> = [lane_y(n)]
+        for _ in 0..(PANE.duration * 1000.0 / FRAME_MS).to_u64() * percent / 100 { let _ = n.frame(); ys.push(lane_y(n)) }
+        let at = ys.len()
+        n.send(.Expand(1))
+        let back = n.watch { x => lane_y(x) }
+        for i in 1..back.len() { ys.push(back[i]) }
+        out.push(within("M4 interruption", "at $percent%, speed change in one frame, share of the way", jerk(ys, at) / travel, std.num.max(0.12f32, natural / travel * 1.5)))
+        out.push(within("M4 interruption", "at $percent%, turns", trace(ys).reversals.to_f32(), 1.0))
+        out.push(within("M4 interruption", "at $percent%, pt from the start at rest", (ys[ys.len() - 1] - ys[0]).abs(), 0.01))
+    }
+
+    // Pops: opened details fade in, closed ones are gone in the same frame.
+    n.settle()
+    n.send(.Expand(1))
+    let fade = n.watch { x => if x.run("Load avg over") is .Some(at) { at.2 } else { 0.0 } }
+    out.push(within("M5 pops", "details fading in, largest opacity step", trace(fade).max_step, MAX_FADE_STEP))
+    out.push(within("M1 budget", "details fading in, ms to 99%", trace(fade).t99.to_f32() * FRAME_MS, BUDGET_APPEAR_MS))
+    n.send(.Expand(1))
+    let _ = n.frame()
+    out.push(within("M5 pops", "closed details, opacity one frame later", if n.run("Load avg over") is .Some(at) { at.2 } else { 0.0 }, 0.08))
+
+    // A tab switch and a picked moment are there on the next frame and then hold still.
+    r.settle()
+    for (what, m) in [("tab switch", Msg.Select(.Services)), ("back to Issues", Msg.Select(.Issues)), ("picked moment", Msg.Scrub(.Some(12)))] {
+        r.send(m)
+        let _ = r.frame()
+        let (first, runs) = (r.picture(), r.sh.core.fb.runs.len())
+        r.settle()
+        r.scene.invalidate()
+        let _ = r.frame()
+        let same = first == r.picture() && runs == r.sh.core.fb.runs.len()
+        out.push(within("M1 one frame", "$what, frames after the first that differ", if same { 0.0 } else { 1.0 }, 0.0))
+    }
+    out.push(within("M1 rest", "movements still going at the frame limit", (r.restless + n.restless + y.restless).to_f32(), 0.0))
+    out.push(within("GPU", "frames with an encoding error", (r.gpu_errors + n.gpu_errors + y.gpu_errors).to_f32(), 0.0))
+
+    let ok = true
+    let text = "homelab-dash --motion-trace, 120 Hz, encoded frames"
+    for c in out {
+        if !c.ok { ok = false }
+        text = "$text\n  ${if c.ok { "PASS" } else { "FAIL" }}  ${c.rule}: ${c.what} = ${c.measured} (limit ${c.limit})"
+    }
+    (ok, move out, text)
+}
+
+/// A checksum of where everything is drawn and how opaque it is.
+pub fn Rig.picture(r: Rig) -> u64 {
+    let sum = 17u64
+    for q in r.sh.core.fb.quads {
+        for x in std.simd.f32x4.to_array(q.rect) { sum = sum.wrapping_mul(31).wrapping_add(x.to_bits().to_u64()) }
+        for x in std.simd.f16x4.to_array(q.fill) { sum = sum.wrapping_mul(31).wrapping_add(x.to_f32().to_bits().to_u64()) }
+    }
+    for t in r.sh.core.fb.runs {
+        for x in std.simd.f32x4.to_array(t.rect) { sum = sum.wrapping_mul(31).wrapping_add(x.to_bits().to_u64()) }
+        for x in std.simd.f32x2.to_array(t.shift) { sum = sum.wrapping_mul(31).wrapping_add(x.to_bits().to_u64()) }
+        sum = sum.wrapping_mul(31).wrapping_add(t.rgba[3].to_u64())
+    }
+    sum
+}

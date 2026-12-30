@@ -1,0 +1,27 @@
+ubuntu-containers   Ready   control-plane,master   376d   v1.36.2+k3s1
+@@--@@
+aiostreams        aiostreams-5cfd9cbfcc-bfhp8               1/1   Running     3 (3d4h ago)    20d
+bgutil            bgutil-provider-7d45567b7b-8n4sg          1/1   Running     5 (3d4h ago)    20d
+cert-manager      cert-manager-558b64cf46-tgbwg             1/1   Running     5 (3d4h ago)    20d
+cert-manager      cert-manager-cainjector-78c8d7cf7-f2d6n   1/1   Running     5 (3d4h ago)    20d
+cert-manager      cert-manager-webhook-d9dc69d78-7vqqc      1/1   Running     4 (3d4h ago)    20d
+hermes-web        firecrawl-api-7b6dfb4b67-q9tl8            1/1   Running     11 (3d4h ago)   20d
+hermes-web        nuq-postgres-0                            1/1   Running     3 (3d4h ago)    20d
+hermes-web        playwright-service-74547dd759-5vbqn       1/1   Running     6 (3d4h ago)    20d
+hermes-web        rabbitmq-74c8f995c8-7d797                 1/1   Running     3 (3d4h ago)    20d
+hermes-web        redis-5f6f8f7566-54gd8                    1/1   Running     3 (3d4h ago)    20d
+hermes-web        searxng-5d645c6d6b-vmjsc                  1/1   Running     0               39h
+hermes-web        searxng-health-monitor-29966250-wtvw6     0/1   Completed   0               35m
+hermes-web        searxng-health-monitor-29966265-twpkz     0/1   Completed   0               20m
+hermes-web        searxng-health-monitor-29966280-gldnd     0/1   Completed   0               5m28s
+hindsight-green   postgres-67b997f758-c7vzx                 1/1   Running     2 (3d4h ago)    13d
+hindsight         hindsight-api-74768dd985-7s8j5            1/1   Running     4 (3d4h ago)    20d
+kube-system       coredns-5f5694d56b-4bdcn                  1/1   Running     63 (3d4h ago)   145d
+kube-system       helm-install-traefik-7rjzq                0/1   Completed   0               121d
+kube-system       helm-install-traefik-crd-d5drr            0/1   Completed   1 (145d ago)    145d
+kube-system       local-path-provisioner-58d557dc48-w2rfg   1/1   Running     29 (3d4h ago)   145d
+kube-system       metrics-server-786d997795-wsfhg           1/1   Running     48 (3d4h ago)   227d
+kube-system       svclb-traefik-89e22a64-j2n2x              2/2   Running     47 (3d4h ago)   145d
+kube-system       traefik-59c7bbd7ff-wfc4x                  1/1   Running     56 (3d4h ago)   121d
+telly             collector-98cb8746c-cjzqz                 1/1   Running     0               4h46m
+trakt-recs        trakt-recs-5b96c47775-tl4fm               1/1   Running     4 (3d4h ago)    20d

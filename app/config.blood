@@ -1,0 +1,248 @@
+/// Runtime configuration for homelab-dash: which machines, units and probes to monitor.
+namespace homelab
+
+@derive(Eq, Show)
+pub struct HostConfig {
+    pub name: str = ""
+    pub ssh_host: str = ""
+    pub system_units: str = "ssh cron"
+    pub user_units: str = ""
+    pub k3s: bool = false
+    pub hermes: bool = false
+    pub t3: bool = false
+    pub grove: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub interval_s: i64 = 10
+    pub local_name: str = "This PC"
+    pub local_system_units: str = "systemd-journald"
+    pub local_user_units: str = ""
+    pub local_t3: bool = false
+    pub local_grove: bool = false
+    pub primary: HostConfig = HostConfig {}
+    pub secondary: HostConfig = HostConfig {}
+    pub automations: bool = false
+    /// True when loaded from an existing config file or env overrides.
+    pub configured: bool = false
+}
+
+/// The value of a `key = value # note` line. Supports TOML single-quoted literal strings
+/// and double-quoted strings with basic escapes (`\"`, `\\`, `\t`). A `#` inside quotes belongs to the value.
+fn cfg_value(raw: str) -> str {
+    let v = raw.trim()
+    if v.starts_with("'") {
+        let rest = v[1..v.len()]
+        let end = rest.find("'") ?? rest.len()
+        return rest[0..end].clone()
+    }
+    if v.starts_with("\"") {
+        let out: Vec<u8> = []
+        let i: u64 = 1
+        while i < v.len() {
+            let b = v.byte(i)
+            if b == '\\' && i + 1 < v.len() {
+                match v.byte(i + 1) {
+                    '"' => { out.push('"'); i += 2 }
+                    '\\' => { out.push('\\'); i += 2 }
+                    't' => { out.push('\t'); i += 2 }
+                    _ => { out.push(b); i += 1 }
+                }
+                continue
+            }
+            if b == '"' { break }
+            out.push(b)
+            i += 1
+        }
+        return std.bytes.to_str(out[0..out.len()]) ?? ""
+    }
+    let hash = v.find("#") ?? v.len()
+    v[0..hash].trim().clone()
+}
+
+fn apply_host_field(mut h: HostConfig, key: str, val: str) {
+    match key {
+        "name" => h.name = val.clone()
+        "ssh_host" => h.ssh_host = val.clone()
+        "system_units" => h.system_units = val.clone()
+        "user_units" => h.user_units = val.clone()
+        "k3s" => h.k3s = val == "true"
+        "hermes" => h.hermes = val == "true"
+        "t3" => h.t3 = val == "true"
+        "grove" => h.grove = val == "true"
+        _ => ()
+    }
+}
+
+pub fn Config.defaults() -> Config { Config {} }
+
+pub fn Config.demo() -> Config {
+    Config {
+        local_name: "Workstation"
+        local_t3: true
+        local_grove: true
+        primary: HostConfig {
+            name: "server-1"
+            ssh_host: "server-1"
+            system_units: "k3s ssh tailscaled cron"
+            user_units: "t3code opencode"
+            k3s: true
+            hermes: true
+            t3: true
+            grove: true
+        }
+        secondary: HostConfig {
+            name: "server-2"
+            ssh_host: "server-2"
+            system_units: "ssh cron"
+            user_units: "t3code"
+            t3: true
+            grove: true
+        }
+        automations: true
+        configured: true
+    }
+}
+
+/// Parses a TOML configuration file into a `Config`, starting from defaults.
+pub fn parse_config(toml: str) -> Config {
+    let cfg = Config.defaults()
+    cfg.configured = true
+    let section = ""
+    for raw in toml.lines() {
+        let line = raw.trim()
+        if line == "" || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            let end = line.find("]") ?? continue
+            section = line[1..end].trim().clone()
+            continue
+        }
+        let eq = line.find("=") ?? continue
+        let key = line[0..eq].trim().clone()
+        let val = cfg_value(line[eq + 1..line.len()])
+        match section {
+            "general" => match key {
+                "interval_s" => {
+                    let n = std.num.parse_i64(val) ?? cfg.interval_s
+                    cfg.interval_s = std.num.clamp(n, 5i64, 300i64)
+                }
+                "local_name" => if val != "" { cfg.local_name = val.clone() }
+                _ => ()
+            }
+            "local" => match key {
+                "name" => if val != "" { cfg.local_name = val.clone() }
+                "system_units" => cfg.local_system_units = val.clone()
+                "user_units" => cfg.local_user_units = val.clone()
+                "t3" => cfg.local_t3 = val == "true"
+                "grove" => cfg.local_grove = val == "true"
+                _ => ()
+            }
+            "primary" => apply_host_field(mut cfg.primary, key, val)
+            "secondary" => apply_host_field(mut cfg.secondary, key, val)
+            "automations" => match key {
+                "enabled" => cfg.automations = val == "true"
+                _ => ()
+            }
+            _ => ()
+        }
+    }
+    if cfg.primary.ssh_host != "" && cfg.primary.name == "" {
+        cfg.primary.name = cfg.primary.ssh_host.clone()
+    }
+    if cfg.secondary.ssh_host != "" && cfg.secondary.name == "" {
+        cfg.secondary.name = cfg.secondary.ssh_host.clone()
+    }
+    cfg
+}
+
+/// Applies optional environment variable overrides for primary and secondary SSH hosts.
+pub fn apply_env_overrides(mut cfg: Config, env_host: Option<str>, env_second: Option<str>) {
+    if env_host is .Some(h) {
+        let trimmed = h.trim()
+        if trimmed != "" {
+            cfg.primary.ssh_host = trimmed.clone()
+            if cfg.primary.name == "" { cfg.primary.name = cfg.primary.ssh_host.clone() }
+            cfg.configured = true
+        }
+    }
+    if env_second is .Some(h) {
+        let trimmed = h.trim()
+        if trimmed != "" {
+            cfg.secondary.ssh_host = trimmed.clone()
+            if cfg.secondary.name == "" { cfg.secondary.name = cfg.secondary.ssh_host.clone() }
+            cfg.configured = true
+        }
+    }
+}
+
+pub fn config_path(config_home: str) -> str {
+    "$config_home/homelab-dash/config.toml"
+}
+
+pub fn load_config(path: str, env_host: Option<str>, env_second: Option<str>) -> Config needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    let cfg = if raw is .Some(text) { parse_config(text) } else { Config.defaults() }
+    apply_env_overrides(mut cfg, env_host, env_second)
+    cfg
+}
+
+/// A commented starter config matching `config.example.toml`.
+pub fn starter_config_toml() -> str {
+    std.text.join([
+        "# homelab-dash configuration"
+        "# Copy to ~/.config/homelab-dash/config.toml or run `homelab-dash --init`."
+        ""
+        "[general]"
+        "interval_s = 10"
+        "local_name = \"This PC\""
+        ""
+        "[local]"
+        "system_units = \"systemd-journald\""
+        "user_units = \"\""
+        "t3 = false"
+        "grove = false"
+        ""
+        "[primary]"
+        "# ssh_host = \"server-1\""
+        "# name = \"server-1\""
+        "system_units = \"ssh cron\""
+        "user_units = \"\""
+        "k3s = false"
+        "hermes = false"
+        "t3 = false"
+        "grove = false"
+        ""
+        "[secondary]"
+        "# ssh_host = \"server-2\""
+        "# name = \"server-2\""
+        "system_units = \"ssh cron\""
+        "user_units = \"\""
+        "t3 = false"
+        "grove = false"
+        ""
+        "[automations]"
+        "enabled = false"
+        ""
+    ], "\n")
+}
+
+/// Writes a starter config file to `path`, creating parent directories as needed.
+pub fn init_config(path: str, force: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if exists && !force {
+        return .Err("Config already exists at $path (use --force to overwrite)")
+    }
+    let slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { slash = .Some(i) }
+    }
+    if slash is .Some(end) && end > 0 {
+        let dir = path[0..end].clone()
+        let made: Option<()> = try std.sys.Fs.make_dir_all(dir)
+        if made is .None { return .Err("Could not create directory $dir") }
+    }
+    let wrote: Option<()> = try std.sys.Fs.write(path, std.bytes.of_str(starter_config_toml()))
+    if wrote is .None { return .Err("Could not write $path") }
+    .Ok("Wrote starter config to $path")
+}

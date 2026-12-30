@@ -1,0 +1,172 @@
+/// Lightweight pure-std CPU and memory metrics collection for the background daemon.
+namespace homelab_core
+
+const METRICS_LIMIT_NS: u64 = 8_000_000_000
+
+@derive(Eq, Show)
+pub struct BadMetrics { pub why: str }
+
+@derive(Copy, Eq)
+pub struct CpuTicks { pub busy: u64 = 0, pub total: u64 = 0 }
+
+pub fn CpuTicks.usage(c: CpuTicks, prev: CpuTicks) -> Option<u64> {
+    if prev.total == 0 || c.total <= prev.total || c.busy < prev.busy { return .None }
+    let delta = c.total - prev.total
+    .Some(std.num.min(100u64, ((c.busy - prev.busy) * 100 + delta / 2) / delta))
+}
+
+@derive(Copy, Eq)
+pub struct LightMetrics {
+    pub cpu: CpuTicks = CpuTicks {}
+    pub usage: Option<u64> = .None
+    pub mem_total: u64 = 0
+    pub mem_free: u64 = 0
+}
+
+pub fn percent_used(used: u64, total: u64) -> u64 {
+    if total == 0 { 0 } else { (used * 100 + total - 1) / total }
+}
+
+pub fn LightMetrics.ram_pct(m: LightMetrics) -> u64 {
+    percent_used(m.mem_total - m.mem_free, m.mem_total)
+}
+
+fn metric_words(line: str) -> Vec<str> {
+    line.replace("\t", " ").split(" ").filter { w => w != "" }
+}
+
+fn metric_num(s: str, what: str) -> u64 fails { BadMetrics } {
+    try { std.num.parse_u64(s)? } catch { _ => fail BadMetrics { why: "$what is not a number: $s" } }
+}
+
+fn metric_first_line(text: str) -> str {
+    let end = text.find("\n") ?? text.len()
+    text[0..end].clone()
+}
+
+fn metric_last_line(text: str) -> str {
+    let out = ""
+    for line in text.lines() { if line.trim() != "" { out = line.trim().clone() } }
+    out
+}
+
+/// Parses lightweight `/proc/meminfo` (`MemTotal:`, `MemAvailable:`) and 1 or 2 `/proc/stat` `cpu` lines.
+pub fn parse_light_metrics(text: str) -> LightMetrics fails { BadMetrics } {
+    let m = LightMetrics {}
+    for line in text.lines() {
+        let w = metric_words(line)
+        if w.len() < 2 { continue }
+        if w[0] == "cpu" {
+            if w.len() < 9 { fail BadMetrics { why: "Incomplete /proc/stat" } }
+            let sample = CpuTicks {}
+            for j in 1..9 {
+                let ticks = metric_num(w[j], "CPU ticks")?
+                sample.total += ticks
+                if j != 4 && j != 5 { sample.busy += ticks }
+            }
+            m.usage = sample.usage(m.cpu)
+            m.cpu = sample
+            continue
+        }
+        match w[0].clone() {
+            "MemTotal:" => m.mem_total = metric_num(w[1], w[0])? * 1024
+            "MemAvailable:" => m.mem_free = metric_num(w[1], w[0])? * 1024
+            _ => ()
+        }
+    }
+    if m.mem_total == 0 || m.mem_free > m.mem_total || m.cpu.total == 0 {
+        fail BadMetrics { why: "Invalid lightweight metrics reading" }
+    }
+    m
+}
+
+/// Reads local `/proc/meminfo` and `/proc/stat` directly without spawning a shell.
+pub fn read_local_light_metrics(need_delta: bool) -> Result<LightMetrics, str> needs { std.sys.Fs, std.sys.Clock } {
+    let mem: Option<str> = try std.sys.Fs.read_text("/proc/meminfo")
+    let st1: Option<str> = try std.sys.Fs.read_text("/proc/stat")
+    let .Some(meminfo) = mem else { return .Err("Local /proc read failed") }
+    let .Some(stat1) = st1 else { return .Err("Local /proc read failed") }
+    let s1 = metric_first_line(stat1)
+    let text = if need_delta {
+        std.sys.Clock.sleep(std.time.nanos(250_000_000))
+        let st2: Option<str> = try std.sys.Fs.read_text("/proc/stat")
+        let .Some(stat2) = st2 else { return .Err("Local /proc read failed") }
+        "$meminfo\n$s1\n${metric_first_line(stat2)}"
+    } else {
+        "$meminfo\n$s1"
+    }
+    match try parse_light_metrics(text) {
+        .Ok(m) => .Ok(m)
+        .Err(_) => .Err("Local /proc read failed")
+    }
+}
+
+fn remote_metrics_script(need_delta: bool) -> str {
+    if need_delta {
+        "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo && head -1 /proc/stat && sleep 0.25 && head -1 /proc/stat"
+    } else {
+        "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo && head -1 /proc/stat"
+    }
+}
+
+fn over_ssh_light(host: str, run_dir: str, script: str) -> std.sys.Command {
+    let c = std.sys.command("ssh")
+    for a in ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2"] { c.args.push(a.clone()) }
+    if run_dir != "" {
+        for a in ["ControlMaster=auto", "ControlPersist=60", "ControlPath=$run_dir/homelab-dash-%C"] { c.args.push("-o"); c.args.push(a.clone()) }
+    }
+    c.args.push(host.clone())
+    c.args.push(script.clone())
+    c.timeout_ns = METRICS_LIMIT_NS
+    c
+}
+
+fn answer_light(o: std.sys.Output, host: str) -> Result<str, str> {
+    let said = metric_last_line(o.stderr)
+    if o.timed_out { return .Err("No answer from $host within ${METRICS_LIMIT_NS / 1_000_000_000} seconds") }
+    match o.status {
+        .Code { code: 0 } => .Ok(o.stdout.clone())
+        .Code { code: 255 } => .Err("Cannot reach $host: ${if said == "" { "ssh failed" } else { said }}")
+        .Code { code } => .Err(if said == "" { "The check failed with exit code $code" } else { "The check failed: $said" })
+        .Signal { number } => .Err("The check was stopped by signal $number")
+        .Unknown => .Err("The check could not start")
+    }
+}
+
+/// Reads lightweight memory and CPU ticks from `host` over a shared SSH control socket.
+pub fn read_remote_light_metrics(host: str, run_dir: str, need_delta: bool) -> Result<LightMetrics, str> needs { std.sys.Process } {
+    let maybe: Option<std.sys.Output> = try std.sys.Process.run(over_ssh_light(host, run_dir, remote_metrics_script(need_delta)))
+    let .Some(o) = move maybe else { return .Err("Cannot reach $host: ssh could not start") }
+    let a = answer_light(o, host)
+    if a is .Err(e) { return .Err(e.clone()) }
+    let text = if a is .Ok(t) { t.clone() } else { "" }
+    match try parse_light_metrics(text) {
+        .Ok(m) => .Ok(m)
+        .Err(bad) => .Err("Unexpected answer. ${bad.why}")
+    }
+}
+
+/// Collects `[local, primary, secondary]` lightweight metrics sequentially.
+pub fn collect_light_round(cfg: Config, run_dir: str, need_delta: bool) -> Vec<Option<LightMetrics>> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let local: Option<LightMetrics> = match read_local_light_metrics(need_delta) {
+        .Ok(m) => .Some(m)
+        .Err(_) => .None
+    }
+    let primary: Option<LightMetrics> = if cfg.primary.ssh_host == "" {
+        .None
+    } else {
+        match read_remote_light_metrics(cfg.primary.ssh_host, run_dir, need_delta) {
+            .Ok(m) => .Some(m)
+            .Err(_) => .None
+        }
+    }
+    let secondary: Option<LightMetrics> = if cfg.secondary.ssh_host == "" {
+        .None
+    } else {
+        match read_remote_light_metrics(cfg.secondary.ssh_host, run_dir, need_delta) {
+            .Ok(m) => .Some(m)
+            .Err(_) => .None
+        }
+    }
+    [local, primary, secondary]
+}

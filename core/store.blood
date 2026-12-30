@@ -1,0 +1,257 @@
+/// Binary persistence (HLH1 v2 + CRC32C), legacy JSON v1 migration, and locked atomic merges.
+namespace homelab_core
+
+pub const BIN_VERSION: u16 = 2
+pub const HISTORY_VERSION: u64 = 1
+
+const MAGIC_0: u8 = 0x48u8 // 'H'
+const MAGIC_1: u8 = 0x4Cu8 // 'L'
+const MAGIC_2: u8 = 0x48u8 // 'H'
+const MAGIC_3: u8 = 0x31u8 // '1'
+const HEADER_LEN: u64 = 16
+const TRAILER_LEN: u64 = 4
+
+@derive(Copy, Eq, std.Json)
+pub struct StoredSample {
+    pub at: i64
+    pub cpu: u64
+    pub ram: u64
+}
+
+@derive(std.Json)
+pub struct MachineHistory {
+    /// Stable machine key (e.g. `"local"`, `"ssh:server-1"`), not a mutable display label.
+    pub name: str
+    pub samples: Vec<StoredSample>
+}
+
+@derive(std.Json)
+pub struct HistoryFile {
+    pub version: u64 = HISTORY_VERSION
+    pub saved_at: i64 = 0
+    pub machines: Vec<MachineHistory> = []
+}
+
+fn empty_rings(count: u64) -> Vec<Ring> {
+    let out: Vec<Ring> = Vec.with_capacity<Ring>(count)
+    for _ in 0..count { out.push(Ring {}) }
+    out
+}
+
+fn parent_dir(path: str) -> Option<str> {
+    let slash: Option<u64> = try std.text.rfind(path, "/")
+    if slash is .Some(at) {
+        return .Some(if at == 0 { "/" } else { path[0..at].clone() })
+    }
+    .None
+}
+
+pub fn history_path(state_home: str) -> str {
+    "$state_home/homelab-dash/history.bin"
+}
+
+pub fn legacy_json_path(state_home: str) -> str {
+    "$state_home/homelab-dash/history.json"
+}
+
+/// Encodes host rings into the HLH1 v2 binary format with a trailing CRC32C checksum.
+pub fn encode_rings_bin(keys: Vec<str>, rings: Vec<Ring>, now: i64) -> Vec<u8> {
+    let count = std.num.min(keys.len(), rings.len())
+    let lo = now - WINDOW_S - 60
+    let hi = now + 60
+    let buf = std.bytes.Bytes.with_capacity(HEADER_LEN + count * 128 + TRAILER_LEN)
+    buf.push_byte(MAGIC_0)
+    buf.push_byte(MAGIC_1)
+    buf.push_byte(MAGIC_2)
+    buf.push_byte(MAGIC_3)
+    buf.push_u16_le(BIN_VERSION)
+    buf.push_u64_le(now.to_u64())
+    buf.push_u16_le(count.to_u16())
+    for i in 0..count {
+        let key_bytes = std.bytes.of_str(keys[i])
+        buf.push_u16_le(key_bytes.len().to_u16())
+        buf.push_bytes(key_bytes.view_of())
+        let valid: Vec<Sample> = []
+        let j: u64 = 0
+        while j < rings[i].len {
+            let s = rings[i].get(j)
+            if s.at >= lo && s.at <= hi && s.cpu <= 100 && s.ram <= 100 {
+                valid.push(s)
+            }
+            j += 1
+        }
+        let start: u64 = if valid.len() > MAX_STORED_SAMPLES { valid.len() - MAX_STORED_SAMPLES } else { 0 }
+        let kept = valid.len() - start
+        if kept == 0 {
+            buf.push_u64_le(0u64)
+            buf.push_u16_le(0u16)
+        } else {
+            let base_at = valid[start].at
+            buf.push_u64_le(base_at.to_u64())
+            buf.push_u16_le(kept.to_u16())
+            let k = start
+            while k < valid.len() {
+                let s = valid[k]
+                buf.push_u16_le((s.at - base_at).to_u16())
+                buf.push_byte(s.cpu.to_u8())
+                buf.push_byte(s.ram.to_u8())
+                k += 1
+            }
+        }
+    }
+    let crc = std.hash.crc32c(buf.view_of())
+    buf.push_u32_le(crc)
+    buf.into_vec()
+}
+
+/// Decodes an HLH1 v2 binary blob, matching hosts by stable key. Returns `.None` on
+/// bad magic, wrong version, truncation, trailing bytes, invalid UTF-8 key, or CRC32C mismatch.
+pub fn decode_rings_bin(raw: [u8], keys: Vec<str>, now: i64, every: i64) -> Option<Vec<Ring>> {
+    if raw.len() < HEADER_LEN + TRAILER_LEN { return .None }
+    let body_len = raw.len() - TRAILER_LEN
+    let want_crc = std.hash.crc32c(raw[0..body_len])
+    let got_crc = std.bytes.load_u32_le(raw, body_len)
+    if want_crc != got_crc { return .None }
+
+    let r = std.bytes.Reader.new(raw[0..body_len])
+    let .Some(b0) = r.u8() else { return .None }
+    let .Some(b1) = r.u8() else { return .None }
+    let .Some(b2) = r.u8() else { return .None }
+    let .Some(b3) = r.u8() else { return .None }
+    if b0 != MAGIC_0 || b1 != MAGIC_1 || b2 != MAGIC_2 || b3 != MAGIC_3 { return .None }
+
+    let .Some(version) = r.u16_le() else { return .None }
+    if version != BIN_VERSION { return .None }
+    let .Some(_saved_at) = r.i64_le() else { return .None }
+    let .Some(host_count) = r.u16_le() else { return .None }
+
+    let out = empty_rings(keys.len())
+    let lo = now - WINDOW_S - every
+    let hi = now + 60
+    for _ in 0..host_count.to_u64() {
+        let .Some(key_len) = r.u16_le() else { return .None }
+        let .Some(key_bytes) = r.take(key_len.to_u64()) else { return .None }
+        let key_opt: Option<str> = try std.bytes.to_str(key_bytes)
+        let .Some(key) = key_opt else { return .None }
+        let .Some(base_at) = r.i64_le() else { return .None }
+        let .Some(sample_count) = r.u16_le() else { return .None }
+        let n = sample_count.to_u64()
+        if r.remaining() < n * 4 { return .None }
+
+        let target: Option<u64> = .None
+        for k in 0..keys.len() {
+            if keys[k] == key {
+                target = .Some(k)
+                break
+            }
+        }
+        if target is .Some(idx) {
+            let valid: Vec<Sample> = []
+            for _ in 0..n {
+                let .Some(dt) = r.u16_le() else { return .None }
+                let .Some(cpu) = r.u8() else { return .None }
+                let .Some(ram) = r.u8() else { return .None }
+                let at = base_at + dt.to_i64()
+                if at >= lo && at <= hi && cpu <= 100u8 && ram <= 100u8 {
+                    valid.push(Sample { at, cpu: cpu.to_u64(), ram: ram.to_u64() })
+                }
+            }
+            out[idx] = Ring.from_vec(valid, now, every)
+        } else {
+            let .Some(_) = r.skip(n * 4) else { return .None }
+        }
+    }
+    if !r.is_empty() { return .None }
+    .Some(move out)
+}
+
+/// Decodes legacy v1 `history.json` text into host rings for seamless upgrade migration.
+pub fn decode_legacy_json(json_text: str, keys: Vec<str>, now: i64, every: i64) -> Vec<Ring> {
+    let out = empty_rings(keys.len())
+    let file = std.json.decode<HistoryFile>(json_text) catch { _ => return out }
+    if file.version != HISTORY_VERSION { return out }
+    for i in 0..keys.len() {
+        let valid: Vec<Sample> = []
+        for m in file.machines {
+            if m.name != keys[i] { continue }
+            for s in m.samples {
+                valid.push(Sample { at: s.at, cpu: s.cpu, ram: s.ram })
+            }
+            break
+        }
+        out[i] = Ring.from_vec(valid, now, every)
+    }
+    out
+}
+
+/// Merges `src` rings into `dst` rings, keeping `dst`'s value on exact timestamp collision.
+pub fn merge_rings(mut dst: Vec<Ring>, src: Vec<Ring>, now: i64, every: i64) {
+    let count = std.num.min(dst.len(), src.len())
+    for i in 0..count {
+        let merged: Vec<Sample> = []
+        let j: u64 = 0
+        while j < dst[i].len {
+            merged.push(dst[i].get(j))
+            j += 1
+        }
+        let k: u64 = 0
+        while k < src[i].len {
+            merged.push(src[i].get(k))
+            k += 1
+        }
+        dst[i] = Ring.from_vec(merged, now, every)
+    }
+}
+
+/// Atomically encodes and writes `rings` to `path` via `std.sys.Fs.write_atomic`.
+pub fn save_rings(path: str, keys: Vec<str>, rings: Vec<Ring>, now: i64) -> bool needs { std.sys.Fs } {
+    if parent_dir(path) is .Some(dir) {
+        let made: Option<()> = try std.sys.Fs.make_dir_all(dir)
+        if made is .None { return false }
+    }
+    let bytes = encode_rings_bin(keys, rings, now)
+    let wrote: Option<()> = try std.sys.Fs.write_atomic(path, bytes.view_of())
+    wrote is .Some(_)
+}
+
+/// Loads `rings` from binary `path`. When `path` is missing and ends with `"history.bin"`,
+/// falls back once to reading the sibling `"history.json"` via `decode_legacy_json`.
+pub fn load_rings(path: str, keys: Vec<str>, now: i64, every: i64) -> Vec<Ring> needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    if raw_opt is .Some(raw) {
+        let decoded = decode_rings_bin(raw.view_of(), keys, now, every)
+        if decoded is .Some(rings) { return rings }
+        return empty_rings(keys.len())
+    }
+    if std.text.ends_with(path, "history.bin") {
+        let base_opt: Option<str> = try std.text.strip_suffix(path, "history.bin")
+        if base_opt is .Some(base) {
+            let legacy_path = "${base}history.json"
+            let json_opt: Option<str> = try std.sys.Fs.read_text(legacy_path)
+            if json_opt is .Some(json_text) {
+                return decode_legacy_json(json_text, keys, now, every)
+            }
+        }
+    }
+    empty_rings(keys.len())
+}
+
+/// Under an exclusive RAII sentinel lock on `path`, loads existing history, merges it into
+/// `rings`, and atomically writes the combined result. Returns `false` if locking or writing fails.
+pub fn merge_and_save_rings(path: str, keys: Vec<str>, mut rings: Vec<Ring>, now: i64, every: i64) -> bool needs { std.sys.Fs } {
+    if parent_dir(path) is .Some(dir) {
+        let made: Option<()> = try std.sys.Fs.make_dir_all(dir)
+        if made is .None { return false }
+    }
+    let lk_opt: Option<std.sys.Fs.Lock> = try std.sys.Fs.lock_path(path, std.sys.Fs.Lock.Kind.Exclusive)
+    match move lk_opt {
+        .Some(lk) => {
+            let disk = load_rings(path, keys, now, every)
+            merge_rings(mut rings, disk, now, every)
+            let ok = save_rings(path, keys, rings, now)
+            std.sys.Fs.Lock.release(move lk)
+            ok
+        }
+        .None => false
+    }
+}

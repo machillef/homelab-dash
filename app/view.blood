@@ -1,0 +1,700 @@
+/// Drawing the lab. Reads a `Lab`, never a machine. Sizes and colors come from `design.blood`.
+namespace homelab
+
+fn type_style(mut v: ui.View<Msg>, size_pt: f32, face: u8, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size_pt, face), color: .Some(ink(rgb)) })
+}
+fn body(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId { type_style(mut v, T_BODY, FACE_TEXT, p.text) }
+fn strong(mut v: ui.View<Msg>, rgb: u32) -> ui.StyleId { type_style(mut v, T_BODY, FACE_STRONG, rgb) }
+fn quiet_text(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId { type_style(mut v, T_SMALL, FACE_TEXT, p.muted) }
+fn number(mut v: ui.View<Msg>, rgb: u32) -> ui.StyleId { type_style(mut v, T_SMALL, FACE_NUM, rgb) }
+/// A number beside larger text. One point below it makes its height even, so centering keeps it on whole pixels.
+fn number_beside(mut v: ui.View<Msg>, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(T_SMALL, FACE_NUM), color: .Some(ink(rgb)), pad: ui.Insets { bottom: HAIRLINE } })
+}
+fn number_right(mut v: ui.View<Msg>, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.aligned(T_SMALL, FACE_NUM, .Right), color: .Some(ink(rgb)) })
+}
+
+fn note(mut v: ui.View<Msg>, p: Palette, key: str, text: str) { v.text_box(key, text, .Fill, .Hug, quiet_text(mut v, p)) }
+fn heading(mut v: ui.View<Msg>, p: Palette, key: str, text: str) { v.text_box(key, text, .Fill, .Hug, type_style(mut v, T_SMALL, FACE_STRONG, p.muted)) }
+fn rule(mut v: ui.View<Msg>, p: Palette, key: str) {
+    v.rect(key, ui.Box { h: .Fixed(HAIRLINE), style: v.style(ui.Style { bg: .Some(ink(p.line)) }) })
+}
+fn panel(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ink(p.panel)), border: .Some(ink(p.line)), border_w: HAIRLINE
+        radius: PANEL_RADIUS, pad: ui.Insets.all(PANEL_PAD)
+    })
+}
+
+/// Shape, name that gives way when space is short, and a value on the right.
+fn row(mut v: ui.View<Msg>, p: Palette, live: bool, key: str, shape: Shape, rgb: u32, name: str, value: str, value_rgb: u32) {
+    // The mark and the value belong to the name's first line, also when the name wraps.
+    v.row(key, ui.Box { gap: GAP_S }) { mut v =>
+        v.row("first", ui.Box { w: .Hug, h: .Fixed(LINE), align: .Center }) { mut v => mark(mut v, "mark", if live { shape } else { .Unknown }, hue(p, live, rgb)) }
+        v.text_box("name", name, .Fill, .Hug, body(mut v, p))
+        v.text("value", value, number(mut v, hue(p, live, value_rgb)))
+    }
+}
+
+/// One source's readings. The line under the title says how fresh they are; when the source is not
+/// live the reason comes first and the last good data, if any, follows without status colors.
+fn section<T>(mut v: ui.View<Msg>, l: Lab, key: str, title: str, f: Feed<T>, inside: |T, bool, mut ui.View<Msg>| -> ()) {
+    let p = l.palette
+    let phase = f.phase(l.now, l.every)
+    let whole = v.open_col(key, ui.Box { gap: GAP_M })
+    v.row("head", ui.Box { align: .Center, gap: GAP_S }) { mut v =>
+        v.text_box("title", title, .Fill, .Hug, type_style(mut v, T_NAME, FACE_STRONG, p.text))
+        let (words, rgb) = match phase {
+            .Waiting => ("Asking…", p.muted)
+            .Live => ("Live, ${l.clock(f.ok_at)}", p.muted)
+            .Late => ("Old reading", p.bad)
+            .Down => ("No answer", p.bad)
+        }
+        v.text("fresh", words, number_beside(mut v, rgb))
+    }
+    if phase is .Down | .Late {
+        let silent = l.silent(f)
+        let why = if silent != "" { "$silent is not answering" } else if phase is .Down { f.error.clone() } else { "No new reading since ${l.clock(f.ok_at)}" }
+        v.text_box("why", why, .Fill, .Hug, type_style(mut v, T_BODY, FACE_TEXT, p.bad))
+        note(mut v, p, "last", if f.data is .Some(_) { "Last good reading at ${l.clock(f.ok_at)}:" } else { "No reading yet" })
+    }
+    if f.data is .Some(d) {
+        let data = v.open_col("data", ui.Box { gap: GAP_S })
+        inside(d, phase is .Live, mut v)
+        v.end(move data)
+    }
+    v.end(move whole)
+}
+
+fn k3s(p: Palette, k: K3s, live: bool, mut v: ui.View<Msg>) {
+    for i in 0..k.nodes.len() { let n = k.nodes[i]
+        let ready = n.status == "Ready"
+        v.col_at("node", i, ui.Box {}) { mut v => row(mut v, p, live, "r", if ready { .Fine } else { .Failure }, if ready { p.good } else { p.bad }, n.name, "${n.status}, ${n.version}", if ready { p.muted } else { p.bad }) }
+    }
+    if k.sick.len() == 0 {
+        note(mut v, p, "pods", if k.pods == 0 { "No pods" } else { "All ${k.pods} pods healthy" })
+        return
+    }
+    heading(mut v, p, "pods", "${k.sick.len()} of ${k.pods} pods unhealthy")
+    for i in 0..k.sick.len() { let pod = k.sick[i]
+        if i == 8 { note(mut v, p, "more", "and ${k.sick.len() - 8} more"); break }
+        v.col_at("pod", i, ui.Box {}) { mut v => row(mut v, p, live, "r", .Failure, p.bad, "${pod.space}/${pod.name}", "${pod.status} ${pod.ready}, ${pod.restarts} restarts", p.bad) }
+    }
+}
+
+fn hermes(p: Palette, h: Hermes, live: bool, now: i64, mut v: ui.View<Msg>) {
+    let up = h.gateway.up()
+    let since = if h.gateway.since > 0 { " for ${span(now - h.gateway.since)}" } else { "" }
+    row(mut v, p, live, "gw", if up { .Fine } else { .Failure }, if up { p.good } else { p.bad }, "Gateway", if up { "Up$since" } else { "Down (${h.gateway.active})" }, if up { p.muted } else { p.bad })
+    for i in 0..h.links.len() { let k = h.links[i]
+        let ok = k.state == "connected"
+        v.col_at("link", i, ui.Box {}) { mut v => row(mut v, p, live, "r", if ok { .Fine } else { .Failure }, if ok { p.good } else { p.bad }, k.name, k.state, if ok { p.muted } else { p.bad }) }
+    }
+    heading(mut v, p, "tasks", if h.tasks.len() == 0 { "No running tasks" } else { "${h.tasks.len()} running ${plural(h.tasks.len(), "task")}" })
+    for i in 0..h.tasks.len() { let t = h.tasks[i]
+        if i == 6 { note(mut v, p, "more", "and ${h.tasks.len() - 6} more"); break }
+        let age = if t.started_at is .Some(s) { span(now - s) } else { "" }
+        v.col_at("task", i, ui.Box {}) { mut v => row(mut v, p, live, "r", .Item, p.muted, t.title, "${t.assignee ?? "unassigned"} $age", p.muted) }
+    }
+    note(mut v, p, "rest", "${h.agents} active ${plural(h.agents, "conversation")}, ${h.waiting} ${plural(h.waiting, "task")} waiting")
+    if h.blocked > 0 { row(mut v, p, live, "blocked", .Warning, p.warn, "Blocked tasks", "${h.blocked}", p.warn) }
+}
+
+/// What failed comes first; what runs is a compact list below it.
+fn services(p: Palette, s: Services, live: bool, now: i64, mut v: ui.View<Msg>) {
+    let up = 0u64
+    for i in 0..s.units.len() { let u = s.units[i]
+        if u.up() { up += 1; continue }
+        let words = if u.load == "not-found" { "not installed" } else { "${u.active} (${u.sub})" }
+        v.col_at("down", i, ui.Box {}) { mut v => row(mut v, p, live, "r", .Failure, p.bad, u.name, words, p.bad) }
+    }
+    for i in 0..s.failed.len() { let g = s.failed[i]
+        if i == 5 { note(mut v, p, "more", "and ${s.failed.len() - 5} more"); break }
+        v.col_at("failed", i, ui.Box {}) { mut v => row(mut v, p, live, "r", .Warning, p.warn, g.name, if g.count == 1 { "failed" } else { "${g.count} failed" }, p.warn) }
+    }
+    heading(mut v, p, "up", "$up of ${s.units.len()} watched services up${if s.failed.len() == 0 { ", no other failed units" } else { "" }}")
+    for i in 0..s.units.len() { let u = s.units[i]
+        if !u.up() { continue }
+        v.col_at("up", i, ui.Box {}) { mut v => row(mut v, p, live, "r", .Fine, p.good, u.name, span(now - u.since), p.muted) }
+    }
+}
+
+fn threads(p: Palette, t: Threads, live: bool, now: i64, mut v: ui.View<Msg>) {
+    if t.running.len() + t.failed.len() == 0 { note(mut v, p, "none", "Nothing running, nothing failed"); return }
+    for i in 0..t.failed.len() { let x = t.failed[i]
+        if i == 8 { note(mut v, p, "morefail", "and ${t.failed.len() - 8} more failed"); break }
+        v.col_at("f", i, ui.Box {}) { mut v => row(mut v, p, live, "r", .Warning, p.warn, x.title, "failed ${span(now - x.at)} ago", p.warn) }
+    }
+    for i in 0..t.running.len() { let x = t.running[i]
+        if i == 12 { note(mut v, p, "morerun", "and ${t.running.len() - 12} more running"); break }
+        v.col_at("w", i, ui.Box {}) { mut v => row(mut v, p, live, "r", .Item, p.muted, x.title, "${x.status} ${span(now - x.at)}", if x.status == "running" { p.muted } else { p.text }) }
+    }
+}
+
+// ---- the board ----
+
+/// A big percentage over its two lines of detail. A picked moment replaces the number, not the detail.
+fn readout(mut v: ui.View<Msg>, p: Palette, key: str, w: f32, percent: Option<u64>, rgb: u32, small: bool, first: str, second: str) {
+    v.col(key, ui.Box { w: .Fixed(w), gap: GAP_XS }) { mut v =>
+        v.text("n", if percent is .Some(n) { "$n%" } else { "–" }, type_style(mut v, if small { T_READOUT_SMALL } else { T_READOUT }, FACE_NUM, rgb))
+        v.text("first", first, number(mut v, p.muted))
+        if second != "" { v.text("second", second, number(mut v, p.muted)) }
+    }
+}
+
+/// One line for each real disk, then the small boot partitions together.
+fn storage(mut v: ui.View<Msg>, p: Palette, m: Machine, live: bool) {
+    let small = ""
+    for i in 0..m.disks.len() {
+        let d = m.disks[i]
+        if d.minor() { small = "$small${if small == "" { "" } else { "   " }}${d.name()} ${d.percent()}%"; continue }
+        let good = d.level() is .Good
+        let rgb = hue(p, live, if good { p.text } else { level_ink(p, d.level()) })
+        v.row_at("disk", i, ui.Box { h: .Fixed(STORE_ROW), gap: GAP_S, align: .Center }) { mut v =>
+            v.text_box("mount", ui.tokens.fit(d.name(), MOUNT_CHARS, .Middle), .Fixed(COL_MOUNT), .Hug, number(mut v, hue(p, live, p.text)))
+            let share = std.num.clamp(v.spring("fill", ratio(d.used, d.used + d.free), DATA), 0.001f32, 0.999f32)
+            let track = v.style(ui.Style { bg: .Some(ink(p.track)), corners: .Capsule, clip_children: true })
+            let fill = v.style(ui.Style { bg: .Some(ink(if good { hue(p, live, p.store) } else { rgb })), corners: .Capsule })
+            v.grid("bar", ui.Box { h: .Fixed(BAR_H), style: track }, [.Fr(share), .Fr(1.0 - share)]) { mut v =>
+                v.rect("fill", ui.Box { h: .Fixed(BAR_H), style: fill })
+                v.spacer("rest", .Fill, .Fixed(BAR_H))
+            }
+            v.text_box("used", "${d.percent()}%", .Fixed(COL_PERCENT), .Hug, number_right(mut v, rgb))
+            v.text_box("free", size(d.free), .Fixed(COL_FREE), .Hug, number_right(mut v, p.muted))
+        }
+    }
+    if small != "" { v.text_box("minor", small, .Fill, .Fixed(STORE_ROW), number(mut v, p.muted)) }
+}
+
+/// The disk nearest to full, for a lane whose storage is folded away.
+fn fullest(mut v: ui.View<Msg>, p: Palette, m: Machine, live: bool) {
+    let at: Option<u64> = .None
+    for i in 0..m.disks.len() {
+        if m.disks[i].minor() { continue }
+        if at is .Some(k) && m.disks[k].percent() >= m.disks[i].percent() { continue }
+        at = .Some(i)
+    }
+    let .Some(k) = at else { return }
+    let d = m.disks[k]
+    v.text("fullest", "${ui.tokens.fit(d.name(), MOUNT_CHARS, .Middle)} ${d.percent()}% full", number(mut v, hue(p, live, if d.level() is .Good { p.muted } else { level_ink(p, d.level()) })))
+}
+
+/// A quiet link: hovering changes its ink only, so its text stays on the column's edge.
+fn link_style(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ink(p.panel)), hover_bg: .Some(ink(p.panel)), pressed_bg: .Some(ink(p.panel))
+        color: .Some(ink(p.muted)), hover_color: .Some(ink(p.text)), pressed_color: .Some(ink(p.text))
+        pad: ui.Insets.xy(0.0, LINK_PAD), font: ui.Font.sized(T_SMALL, FACE_TEXT)
+    })
+}
+
+/// What one lane needs besides the machine: the shared axis and the shared column widths.
+@derive(Copy)
+struct Lane { wide: bool, w: f32, head: f32, span: f32 }
+
+fn lane_plot(mut v: ui.View<Msg>, l: Lab, i: u64, live: bool, a: Lane, h: f32) {
+    let w = a.w
+    plot(mut v, l.palette, l.history[i], live, a.head, a.span, l.hour(), l.every, l.picked(), w, h)
+    let mask = ui.InputMask.of(.Move).with(.Leave)
+    v.on_input_masked(mask) { move e =>
+        match e.kind {
+            .Move => { let k = plot_slot(e.x, w, l.span(), l.every); if l.scrub == .Some(k) { .Take } else { .Send(.Scrub(.Some(k))) } }
+            .Leave => if l.scrub is .None { .Pass } else { .Send(.Scrub(.None)) }
+            _ => .Pass
+        }
+    }
+}
+
+fn shorten_home(path: str) -> str {
+    if !path.starts_with("/home/") { return path.clone() }
+    let rest = path[6..path.len()]
+    let rel = rest.find("/") ?? return path.clone()
+    "~${rest[rel..rest.len()]}"
+}
+
+fn has_grove(l: Lab, i: u64) -> bool {
+    match i { 0 => l.has_local_grove, 1 => l.has_server_grove, _ => l.has_second_grove }
+}
+
+fn worktrees_line(l: Lab, i: u64) -> str {
+    if !has_grove(l, i) { return "Worktrees disabled" }
+    let phase = l.scan_phase(i)
+    if phase is .Live && l.grove[i].data is .Some(g) {
+        return if g.trees.len() == 0 { "No worktrees" } else { "${g.trees.len()} ${plural(g.trees.len(), "worktree")}, ${size(g.bytes)}" }
+    }
+    if phase is .Waiting { "Scanning worktrees…" } else { "Worktrees unavailable" }
+}
+
+/// Why a machine has no fresh reading: over its old numbers, or in place of the ones it never sent.
+fn trouble(mut v: ui.View<Msg>, l: Lab, f: Feed<Machine>, phase: Phase) {
+    let p = l.palette
+    if !(phase is .Down | .Late) { return }
+    v.col("trouble", ui.Box { gap: GAP_XS }) { mut v =>
+        v.text_box("why", if phase is .Down { f.error.clone() } else { "No new reading since ${l.clock(f.ok_at)}" }, .Fill, .Hug, type_style(mut v, T_BODY, FACE_TEXT, p.bad))
+        if f.data is .Some(_) { note(mut v, p, "last", "Last good reading at ${l.clock(f.ok_at)}, ${span(l.now - f.ok_at)} ago:") }
+    }
+}
+
+fn lane(mut v: ui.View<Msg>, l: Lab, f: Feed<Machine>, name: str, i: u64, a: Lane, issues: Vec<Issue>) {
+    let p = l.palette
+    let phase = f.phase(l.now, l.every)
+    let live = phase is .Live
+    let problems = issues.filter { x => x.host == name }
+    let (words, shape, rgb) = match phase {
+        .Waiting => ("Checking", Shape.Unknown, p.muted)
+        .Live => if problems.len() > 0 { ("${problems.len()} ${plural(problems.len(), "issue")}", level_shape(problems[0].level), level_ink(p, problems[0].level)) } else { ("Online", Shape.Fine, p.good) }
+        .Late => ("Old reading", Shape.Failure, p.bad)
+        .Down => ("No answer", Shape.Failure, p.bad)
+    }
+    let picked: Option<Sample> = if l.picked() is .Some(at) { l.history[i].near(at, l.every) } else { .None }
+    let past = l.scrub is .Some(_)
+    let open = a.wide || l.expanded[i]
+    let glide = v.style(ui.Style { bg: .Some(ink(if a.wide { p.panel } else { p.page })), animate: true, transition: .Curve(PANE) })
+    v.col_at("lane", i, ui.Box { gap: GAP_L, style: glide }) { mut v =>
+        if i > 0 || !a.wide { rule(mut v, p, "edge") }
+        if f.data is .Some(_) { trouble(mut v, l, f, phase) }
+        v.row("body", ui.Box { gap: GAP_XL }) { mut v =>
+            v.col("ident", ui.Box { w: if a.wide { .Fixed(COL_IDENT) } else { .Fill }, gap: GAP_S }) { mut v =>
+                v.row("title", ui.Box { gap: GAP_S, align: .Center }) { mut v =>
+                    mark(mut v, "mark", shape, rgb)
+                    v.text_box("name", name, .Fill, .Hug, type_style(mut v, T_NAME, FACE_STRONG, p.text))
+                    if !a.wide && f.data is .Some(_) { v.button_box("toggle", if open { "Less" } else { "Details" }, .Hug, .Fixed(HIT_MIN), page_link(mut v, p), .Expand(i)) }
+                }
+                v.row("state", ui.Box { gap: GAP_S, align: .Center }) { mut v =>
+                    v.text("words", words, type_style(mut v, T_SMALL, FACE_STRONG, rgb))
+                    if f.data is .Some(m) { note(mut v, p, "up", "up ${span(m.uptime_s.to_i64())}") }
+                    if !a.wide && !open && f.data is .Some(m) { fullest(mut v, p, m, live) }
+                }
+                if a.wide {
+                    v.button_box("trees", "${worktrees_line(l, i)}  ›", .Hug, .Fixed(HIT_MIN), link_style(mut v, p), .Select(.Worktrees))
+                } else if f.data is .Some(m) {
+                    v.row("readings", ui.Box { gap: GAP_M }) { mut v => readings(mut v, l, m, i, live, past, picked, a) }
+                }
+            }
+            if a.wide && f.data is .Some(m) {
+                readings(mut v, l, m, i, live, past, picked, a)
+                v.col("store", ui.Box { w: .Fixed(COL_STORE) }) { mut v => storage(mut v, p, m, live) }
+            } else if a.wide { trouble(mut v, l, f, phase) }
+        }
+        if !a.wide && f.data is .None { trouble(mut v, l, f, phase) }
+        if !a.wide && open && f.data is .Some(m) {
+            let appear = v.style(ui.Style { fade_enter: true, transition: .Curve(APPEAR) })
+            v.col("more", ui.Box { gap: GAP_S, style: appear }) { mut v =>
+                row(mut v, p, live, "load", if m.load_level() is .Good { .Fine } else { level_shape(m.load_level()) }, level_ink(p, m.load_level()), "Load avg over 1, 5 and 15 min", loads(m), p.text)
+                storage(mut v, p, m, live)
+                v.button_box("trees", "${worktrees_line(l, i)}  ›", .Hug, .Fixed(HIT_MIN), page_link(mut v, p), .Select(.Worktrees))
+            }
+        }
+        if !a.wide { v.spacer("foot", .Fill, .Fixed(HAIRLINE)) }
+    }
+}
+
+fn page_link(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    let s = v.lookup_style(link_style(mut v, p))
+    v.style(ui.Style { bg: .Some(ink(p.page)), hover_bg: .Some(ink(p.page)), pressed_bg: .Some(ink(p.page)), ..s })
+}
+
+fn loads(m: Machine) -> str { "${tenths(m.load1)} ${tenths(m.load5)} ${tenths(m.load15)}" }
+
+/// CPU, RAM and their shared plot.
+priv fn readings(mut v: ui.View<Msg>, l: Lab, m: Machine, i: u64, live: bool, past: bool, picked: Option<Sample>, a: Lane) {
+    let p = l.palette
+    let cpu: Option<u64> = if past { if picked is .Some(s) { .Some(s.cpu) } else { .None } } else { m.usage }
+    let ram: Option<u64> = if past { if picked is .Some(s) { .Some(s.ram) } else { .None } } else { .Some(percent_of(m.mem_used(), m.mem_total)) }
+    let cpu_rgb = hue(p, live, if m.load_level() is .Good || past { p.cpu } else { level_ink(p, m.load_level()) })
+    let ram_rgb = hue(p, live, if m.mem_level() is .Good || past { p.ram } else { level_ink(p, m.mem_level()) })
+    readout(mut v, p, "cpu", if a.wide { COL_CPU } else { COL_READOUT }, cpu, cpu_rgb, !a.wide, "${m.cores} cores", if a.wide && !past { "load ${loads(m)}" } else { "" })
+    readout(mut v, p, "ram", if a.wide { COL_RAM } else { COL_READOUT }, ram, ram_rgb, !a.wide, "of ${size(m.mem_total)}", if a.wide && !past { "${size(m.mem_used())} used" } else { "" })
+    lane_plot(mut v, l, i, live, a, if a.wide { PLOT_H } else { PLOT_H_SMALL })
+}
+
+fn seconds(s: i64) -> str {
+    if s < 60 { return "${s}s" }
+    if s < 3600 { return if s % 60 == 0 { "${s / 60}m" } else { "${s / 60}m ${s % 60}s" } }
+    let m = s % 3600 / 60
+    if m == 0 { "${s / 3600}h" } else { "${s / 3600}h ${m}m" }
+}
+
+/// Column names, and over the plots the span they cover or the moment under the pointer.
+fn board_head(mut v: ui.View<Msg>, l: Lab, wide: bool, w: f32) {
+    let p = l.palette
+    v.row("columns", ui.Box { h: .Fixed(HEAD_H), gap: if wide { GAP_XL } else { GAP_M }, align: .Center }) { mut v =>
+        if wide { v.text_box("machine", "Machine", .Fixed(COL_IDENT), .Hug, quiet_text(mut v, p)) }
+        v.row("cpu", ui.Box { w: .Fixed(if wide { COL_CPU } else { COL_READOUT }), gap: GAP_S, align: .Center }) { mut v =>
+            swatch(mut v, p, true)
+            note(mut v, p, "t", "CPU")
+        }
+        v.row("ram", ui.Box { w: .Fixed(if wide { COL_RAM } else { COL_READOUT }), gap: GAP_S, align: .Center }) { mut v =>
+            swatch(mut v, p, false)
+            note(mut v, p, "t", "RAM")
+        }
+        v.row("time", ui.Box { w: .Fixed(w), align: .Center, style: v.style(ui.Style { pad: ui.Insets { right: PLOT_RIGHT } }) }) { mut v =>
+            if l.picked() is .Some(at) {
+                v.text_box("at", "${l.clock(at)}, ${span(l.head() - at)} earlier", .Fill, .Hug, number(mut v, p.text))
+            } else {
+                let full = l.span() == WINDOW_S
+                let more = if w < PLOT_NOTE_FROM { "" } else if full { ", scale 0–100%" } else { ", since this window opened" }
+                let lone = l.history.all { h => h.samples.len() < 2 }
+                if lone { note(mut v, p, "from", if w < PLOT_NOTE_FROM { "First reading" } else { "First reading, the line starts with the next" }) }
+                else { note(mut v, p, "from", "${seconds(l.span())} ago$more") }
+                v.text("to", "now", quiet_text(mut v, p))
+            }
+        }
+        if wide {
+            v.row("store", ui.Box { w: .Fixed(COL_STORE) }) { mut v =>
+                note(mut v, p, "t", "Storage used")
+                v.text("free", "Free", quiet_text(mut v, p))
+            }
+        }
+    }
+}
+
+fn board(mut v: ui.View<Msg>, l: Lab, wide: bool, w: f32, issues: Vec<Issue>) {
+    let p = l.palette
+    let fixed = if wide { PANEL_PAD * 2.0 + COL_IDENT + COL_CPU + COL_RAM + COL_STORE + GAP_XL * 4.0 } else { COL_READOUT * 2.0 + GAP_M * 2.0 }
+    let plot_w = std.num.max(PLOT_MIN, (w - fixed).floor())
+    let head = v.spring("head-${l.hour()}", (l.head() - l.hour()).to_f32(), DATA)
+    let a = Lane { wide, w: plot_w, head, span: v.spring("span", l.span().to_f32(), DATA) }
+    let names = l.names()
+    let whole = v.open_col("board", ui.Box { gap: GAP_L, style: if wide { panel(mut v, p) } else { v.style(ui.Style {}) } })
+    board_head(mut v, l, wide, plot_w)
+    lane(mut v, l, l.local, names[0], 0, a, issues)
+    if l.host != "" { lane(mut v, l, l.server, names[1], 1, a, issues) }
+    if l.second != "" { lane(mut v, l, l.second_machine, names[2], 2, a, issues) }
+    v.end(move whole)
+}
+
+// ---- below the board ----
+
+fn worktrees(mut v: ui.View<Msg>, l: Lab, i: u64, name: str) {
+    let p = l.palette
+    let scan = l.grove[i]
+    let phase = l.scan_phase(i)
+    v.col("scan", ui.Box { gap: GAP_M }) { mut v =>
+        v.text_box("name", name, .Fill, .Hug, type_style(mut v, T_NAME, FACE_STRONG, p.text))
+        if phase is .Waiting { note(mut v, p, "wait", "Scanning…") }
+        if phase is .Down { v.text_box("why", scan.error, .Fill, .Hug, type_style(mut v, T_BODY, FACE_TEXT, p.bad)) }
+        let .Some(g) = scan.data else { return }
+        let live = phase is .Live
+        note(mut v, p, "age", "${if live { "Scanned" } else { "Old reading," }} ${l.clock(scan.ok_at)}, ${size(g.bytes)} in total")
+        if g.unreadable > 0 { note(mut v, p, "partial", "${g.unreadable} unreadable ${plural(g.unreadable, "folder")}") }
+        if g.trees.len() == 0 { note(mut v, p, "empty", "No linked worktrees") }
+        for j in 0..g.trees.len() { let t = g.trees[j]
+            v.col_at("tree", j, ui.Box { gap: GAP_XS }) { mut v =>
+                let odd = t.broken || t.locked
+                let label = if t.broken { "Missing repo" } else if t.locked { "${t.branch}, locked" } else { t.branch.clone() }
+                row(mut v, p, live, "branch", if odd { .Warning } else { .Item }, if odd { p.warn } else { p.muted }, label, size(t.bytes), p.text)
+                v.text_box("path", shorten_home(t.path), .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(T_SMALL, FACE_NUM), color: .Some(ink(p.muted)), pad: ui.Insets { left: MARK + GAP_S } }))
+            }
+        }
+    }
+}
+
+fn disabled_section(mut v: ui.View<Msg>, p: Palette, key: str, title: str) {
+    v.col(key, ui.Box { gap: GAP_S }) { mut v =>
+        v.text_box("title", title, .Fill, .Hug, type_style(mut v, T_NAME, FACE_STRONG, p.text))
+        note(mut v, p, "off", "Disabled in config.toml")
+    }
+}
+
+fn details(l: Lab, name: str, i: u64, mut v: ui.View<Msg>) {
+    let p = l.palette
+    let now = l.now
+    match l.tab {
+        .Worktrees => if has_grove(l, i) { worktrees(mut v, l, i, name) } else { disabled_section(mut v, p, "scan-off", name) }
+        .Services => {
+            match i {
+                0 => if l.has_local_services { section(mut v, l, "local", name, l.local_services) { d, live, mut v => services(p, d, live, now, mut v) } } else { disabled_section(mut v, p, "local-off", name) }
+                1 => if l.has_server_services { section(mut v, l, "server", name, l.services) { d, live, mut v => services(p, d, live, now, mut v) } }
+                _ => if l.has_second_services { section(mut v, l, "second", name, l.second_services) { d, live, mut v => services(p, d, live, now, mut v) } }
+            }
+            if i == 1 && l.has_k3s { section(mut v, l, "k3s", "k3s", l.k3s) { d, live, mut v => k3s(p, d, live, mut v) } }
+        }
+        .Activity => {
+            match i {
+                0 => if l.has_local_t3 { section(mut v, l, "local", "T3 on $name", l.local_threads) { d, live, mut v => threads(p, d, live, now, mut v) } } else { disabled_section(mut v, p, "local-off", "T3 on $name") }
+                1 => if l.has_server_t3 { section(mut v, l, "server", "T3 on $name", l.server_threads) { d, live, mut v => threads(p, d, live, now, mut v) } }
+                _ => if l.has_second_t3 { section(mut v, l, "second", "T3 on $name", l.second_threads) { d, live, mut v => threads(p, d, live, now, mut v) } }
+            }
+            if i == 1 && l.has_hermes { section(mut v, l, "hermes", "Hermes", l.hermes) { d, live, mut v => hermes(p, d, live, now, mut v) } }
+        }
+        .Issues | .Automations => ()
+    }
+}
+
+fn alerts(mut v: ui.View<Msg>, l: Lab, issues: Vec<Issue>, small: bool) {
+    let p = l.palette
+    v.col("issues", ui.Box { gap: GAP_M, style: panel(mut v, p) }) { mut v =>
+        if issues.len() == 0 {
+            if l.waiting() { note(mut v, p, "wait", "Nothing to report before every machine has answered.") }
+            else if l.host == "" && l.second == "" { note(mut v, p, "ok", "Local-only mode. Run homelab-dash --init to add SSH servers.") }
+            else { note(mut v, p, "ok", "Every machine answered, and nothing needs a look.") }
+        }
+        for i in 0..issues.len() { let x = issues[i]
+            v.col_at("issue", i, ui.Box { gap: GAP_M, style: v.style(ui.Style { fade_enter: true, transition: .Curve(APPEAR) }) }) { mut v =>
+                if i > 0 { rule(mut v, p, "divider") }
+                v.row("item", ui.Box { gap: GAP_S, align: if small { .Start } else { .Center } }) { mut v =>
+                    let rgb = level_ink(p, x.level)
+                    mark(mut v, "mark", level_shape(x.level), rgb)
+                    if small {
+                        v.col("what", ui.Box { gap: GAP_XS }) { mut v =>
+                            v.text_box("host", x.host, .Fill, .Hug, strong(mut v, p.text))
+                            v.text_box("text", x.text, .Fill, .Hug, body(mut v, p))
+                        }
+                        return
+                    }
+                    v.text_box("level", if x.level is .Bad { "Error" } else { "Warning" }, .Fixed(COL_LEVEL), .Hug, strong(mut v, rgb))
+                    v.text_box("host", x.host, .Fixed(COL_ISSUE_HOST), .Hug, strong(mut v, p.text))
+                    v.text_box("text", x.text, .Fill, .Hug, body(mut v, p))
+                }
+            }
+        }
+    }
+}
+
+/// A button that is one of a set. Only its colors tell the chosen one apart, so choosing moves nothing.
+priv fn choice(mut v: ui.View<Msg>, p: Palette, key: str, label: str, active: bool, small: bool, move msg: Msg) {
+    let s = v.style(ui.Style {
+        color: .Some(ink(if active { p.text } else { p.muted })), hover_color: .Some(ink(p.text))
+        bg: .Some(ink(if active { p.raised } else { p.page })), hover_bg: .Some(ink(if active { p.raised } else { p.hover }))
+        pressed_bg: .Some(ink(p.pressed))
+        border: .Some(ink(if active { p.muted } else { p.page })), border_w: HAIRLINE
+        hover_border: .Some(ink(if active { p.muted } else { p.line }))
+        radius: CONTROL_RADIUS, pad: ui.Insets.xy(if small { GAP_S } else { GAP_M }, GAP_XS)
+        font: ui.Font.aligned(if small { T_SMALL } else { T_BODY }, FACE_STRONG, .Center)
+    })
+    v.button_box(key, label, .Hug, .Fixed(HIT_MIN), s, move msg)
+}
+
+fn headline(issues: Vec<Issue>) -> str {
+    for x in issues {
+        if x.text != UNREACHABLE { continue }
+        let more = issues.len() - 1
+        return "${x.host} cannot be reached${if more == 0 { "" } else { ", $more more ${plural(more, "issue")}" }}"
+    }
+    let count = "${issues.len()} ${plural(issues.len(), "issue")}"
+    if (issues.all { x => x.host == issues[0].host }) { "$count on ${issues[0].host}" } else { count }
+}
+
+fn top(mut v: ui.View<Msg>, l: Lab, issues: Vec<Issue>, small: bool) {
+    let p = l.palette
+    v.row("top", ui.Box { align: .Center, gap: GAP_M }) { mut v =>
+        let (words, shape, rgb) = if issues.len() > 0 {
+            (headline(issues), level_shape(issues[0].level), level_ink(p, issues[0].level))
+        } else if l.waiting() { ("Asking the machines…", Shape.Unknown, p.muted) } else { ("No issues detected", Shape.Fine, p.good) }
+        mark(mut v, "state", shape, rgb)
+        v.text_box("headline", words, .Fill, .Hug, type_style(mut v, T_TITLE, FACE_STRONG, p.text))
+        let newest = l.newest()
+        v.text("age", if newest == 0 { "Waiting for readings" } else if small { l.clock(newest) } else { "Last reading ${l.clock(newest)}" }, number_beside(mut v, p.muted))
+    }
+}
+
+fn tabs(mut v: ui.View<Msg>, l: Lab, small: bool) {
+    let p = l.palette
+    let all = [Tab.Issues, Tab.Worktrees, Tab.Services, Tab.Activity, Tab.Automations]
+    let labels = ["Issues", "Worktrees", "Services", "Activity", if small { "Jobs" } else { "Automations" }]
+    v.row("tabs", ui.Box { gap: if small { GAP_L } else { GAP_XL }, style: v.style(ui.Style { animate: true, transition: .Curve(PANE) }) }) { mut v =>
+        for i in 0..all.len() {
+            let active = l.tab == all[i]
+            v.col(labels[i], ui.Box { w: .Hug }) { mut v =>
+                let s = v.style(ui.Style {
+                    bg: .Some(ink(p.page)), hover_bg: .Some(ink(p.page)), pressed_bg: .Some(ink(p.page))
+                    color: .Some(ink(if active { p.text } else { p.muted })), hover_color: .Some(ink(p.text)), pressed_color: .Some(ink(p.text))
+                    pad: ui.Insets.zero(), font: ui.Font.sized(T_BODY, FACE_STRONG)
+                })
+                v.button_box("open", labels[i], .Hug, .Fixed(HIT_MIN), s, .Select(all[i]))
+                v.rect("line", ui.Box { h: .Fixed(UNDERLINE), style: v.style(ui.Style { bg: .Some(ink(if active { p.text } else { p.page })) }) })
+            }
+            v.key(.Char { ch: 49 + i.to_u32() }, ui.Mods {}, .Select(all[i]))
+        }
+    }
+    v.key(.Left, ui.Mods {}, .ScrubBy(1))
+    v.key(.Right, ui.Mods {}, .ScrubBy(-1))
+    v.key(.Escape, ui.Mods {}, .Scrub(.None))
+}
+
+pub fn draw(l: Lab, mut v: ui.View<Msg>) {
+    let p = l.palette
+    // The one place that reads the window's width: below WIDE_FROM the columns become rows.
+    let width = v.width()
+    let small = width < SMALL_BELOW
+    let wide = width >= WIDE_FROM
+    let issues = l.issues()
+    let edge = if small { EDGE_NARROW } else { std.num.max(EDGE_WIDE, ((width - PAGE_MAX) / 2.0).floor()) }
+    let w = width - edge * 2.0
+    let root = v.open_col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(p.page)) }) })
+    // The verdict and the tabs stay put: only what is under them scrolls and changes.
+    v.col("head", ui.Box { gap: GAP_M, style: v.style(ui.Style { pad: ui.Insets { left: edge, right: edge, top: GAP_XL } }) }) { mut v =>
+        top(mut v, l, issues, small)
+        tabs(mut v, l, small)
+    }
+    rule(mut v, p, "shelf")
+    // Each tab scrolls on its own, so a long list never moves the next tab's start.
+    v.scroll(PAGES[tab_ix(l.tab)], ui.Box { h: .Fill, gap: GAP_L, style: v.style(ui.Style { bg: .Some(ink(p.page)), pad: ui.Insets { left: edge, right: edge, top: GAP_L } }) }) { mut v =>
+        if l.tab is .Issues { board(mut v, l, wide, w, issues) }
+        // A tab's content is a new subtree, so it is simply there on the next frame.
+        v.col_at("stage", tab_ix(l.tab), ui.Box { gap: GAP_L, style: v.style(ui.Style { animate: true, transition: .Curve(PANE) }) }) { mut v =>
+            match l.tab {
+                .Automations => automations(mut v, l, width)
+                .Issues => alerts(mut v, l, issues, small)
+                _ => {
+                    let names = l.names()
+                    let shown_hosts: Vec<u64> = [0]
+                    if l.host != "" { shown_hosts.push(1) }
+                    if l.second != "" { shown_hosts.push(2) }
+                    v.col("panel", ui.Box { style: panel(mut v, p) }) { mut v =>
+                        if wide {
+                            v.row("columns", ui.Box { gap: GAP_XL * 2.0 }) { mut v =>
+                                for i in shown_hosts { v.col_at("column", i, ui.Box { gap: GAP_XL }) { mut v => details(l, names[i], i, mut v) } }
+                            }
+                        } else {
+                            v.col("columns", ui.Box { gap: GAP_XL }) { mut v =>
+                                for pos in 0..shown_hosts.len() { let i = shown_hosts[pos]; v.col_at("column", i, ui.Box { gap: GAP_XL }) { mut v => if pos > 0 { rule(mut v, p, "edge") }; details(l, names[i], i, mut v) } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.spacer("bottom-pad", .Fill, .Fixed(BOTTOM_PAD))
+    }
+    v.end(move root)
+}
+
+const PAGES: [str; 5] = ["page", "worktrees-page", "services-page", "activity-page", "automations-page"]
+fn tab_ix(t: Tab) -> u64 { match t { .Issues => 0, .Worktrees => 1, .Services => 2, .Activity => 3, .Automations => 4 } }
+
+/// Rows of choices that wrap by their real width.
+fn filters(mut v: ui.View<Msg>, p: Palette, machine: bool, all: Vec<str>, shown: Vec<u64>, selected: u64, w: f32) {
+    let font = ui.Font.sized(T_SMALL, FACE_STRONG)
+    let start = 0u64
+    let line = 0u64
+    while start < shown.len() {
+        let end = start
+        let used = 0.0f32
+        while end < shown.len() {
+            let next = v.measure_text(all[shown[end]], font).ceil() + (GAP_S + HAIRLINE) * 2.0 + GAP_XS
+            if end > start && used + next > w { break }
+            used += next
+            end += 1
+        }
+        v.row_at(if machine { "machine" } else { "category" }, line, ui.Box { gap: GAP_XS }) { mut v =>
+            for k in start..end { let i = shown[k]; choice(mut v, p, all[i], all[i], selected == i, true, .Filter(machine, i)) }
+        }
+        start = end
+        line += 1
+    }
+}
+
+/// Whether choice `k` of `all` keeps this job. Choice 0 keeps everything.
+fn job_matches(r: Job, all: Vec<str>, machine: bool, k: u64) -> bool {
+    if k == 0 { return true }
+    if machine { return k < all.len() && all[k] == r.host }
+    match k { 1 => r.problem, 2 => r.overlap != "", 9 => !all.contains(r.source), _ => k < all.len() && all[k] == r.source }
+}
+
+fn automations(mut v: ui.View<Msg>, l: Lab, width: f32) {
+    let p = l.palette
+    if !l.has_automations {
+        note(mut v, p, "disabled", "Disabled in config.toml")
+        return
+    }
+    let hosts: Vec<str> = ["All hosts"]
+    for name in l.names() {
+        if name != "" && !hosts.contains(name) { hosts.push(name.clone()) }
+    }
+    if l.jobs.data is .Some(js) {
+        let extra: Vec<str> = []
+        for j in js {
+            if j.host != "" && !hosts.contains(j.host) && !extra.contains(j.host) {
+                extra.push(j.host.clone())
+            }
+        }
+        extra.sort_by { a, b => a.cmp(b) }
+        for h in move extra { hosts.push(move h) }
+    }
+    let sources: Vec<str> = ["All jobs", "Problems", "Overlaps", "T3", "Workflow", "OpenCode", "Hermes", "Timer", "k3s", "Other"]
+    let machine_sel = if l.machine_filter < hosts.len() { l.machine_filter } else { 0 }
+    let phase = l.jobs.phase(l.now, l.scan_every())
+    let live = phase is .Live
+    let wide = width >= TABLE_FROM
+    // Only choices that would show something, and the chosen one so it can be left.
+    v.col("selectors", ui.Box { gap: GAP_M }) { mut v =>
+        let room = width - (if width < SMALL_BELOW { EDGE_NARROW } else { EDGE_WIDE }) * 2.0
+        for machine in [true, false] {
+            let (all, selected) = if machine { (hosts.clone(), machine_sel) } else { (sources.clone(), l.job_filter) }
+            let shown: Vec<u64> = []
+            for k in 0..all.len() {
+                let used = k == 0 || k == selected || (l.jobs.data is .Some(js) && (js.any { r => job_matches(r, all, machine, k) }))
+                if used { shown.push(k) }
+            }
+            v.col(if machine { "hosts" } else { "kinds" }, ui.Box { gap: GAP_XS }) { mut v => filters(mut v, p, machine, all, shown, selected, room) }
+        }
+    }
+    if phase is .Waiting { note(mut v, p, "reading", "Reading schedules…") }
+    if phase is .Down { v.text_box("error", l.jobs.error, .Fill, .Hug, type_style(mut v, T_BODY, FACE_TEXT, p.bad)) }
+    let .Some(jobs) = l.jobs.data else { return }
+    let visible = jobs.filter { r => job_matches(r, hosts, true, machine_sel) && job_matches(r, sources, false, l.job_filter) }
+    let n = visible.filter { x => x.problem }.len()
+    v.col("jobs", ui.Box { gap: GAP_M, style: panel(mut v, p) }) { mut v =>
+        v.row("summary", ui.Box { gap: GAP_M, align: .Center }) { mut v =>
+            v.text("count", "${visible.len()} of ${jobs.len()} entries", strong(mut v, p.text))
+            if n > 0 { v.text("problems", "$n ${plural(n, "problem")}${if wide { ", not counted under Issues" } else { "" }}", strong(mut v, hue(p, live, p.bad))) }
+            v.text_box("meta", "${if live { "Read" } else { "Old reading," }} ${l.clock(l.jobs.ok_at)}. Times are UTC", .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(T_SMALL, FACE_TEXT, .Right), color: .Some(ink(if live { p.muted } else { p.warn })) }))
+        }
+        if l.job_filter == 2 { note(mut v, p, "hint", "Shared work may be intentional when one host manages tasks for others.") }
+        if wide {
+            v.row("columns", ui.Box { gap: GAP_M }) { mut v =>
+                let small = quiet_text(mut v, p)
+                v.text_box("state", "Status", .Fixed(COL_STATUS), .Hug, small)
+                v.text_box("host", "Host", .Fixed(COL_HOST), .Hug, small)
+                v.text_box("src", "Source", .Fixed(COL_SOURCE), .Hug, small)
+                v.text_box("name", "Automation", .Fill, .Hug, small)
+                v.text_box("cadence", "Schedule", .Fixed(COL_CADENCE), .Hug, small)
+                v.text_box("last", "Last run", .Fixed(COL_WHEN), .Hug, small)
+                v.text_box("due", "Next run", .Fixed(COL_WHEN), .Hug, small)
+            }
+        }
+        if visible.len() == 0 { note(mut v, p, "empty", "No matching schedules") }
+        for i in 0..visible.len() {
+            let j = visible[i]
+            let (shape, tone) = if j.problem { (Shape.Failure, p.bad) } else if j.status == "OK" { (Shape.Fine, p.good) } else if j.status == "Running" { (Shape.Item, p.text) } else { (Shape.Unknown, p.muted) }
+            let rgb = hue(p, live, tone)
+            v.col_at("schedule", i, ui.Box { gap: GAP_M }) { mut v =>
+                rule(mut v, p, "divider")
+                if wide {
+                    v.row("task", ui.Box { gap: GAP_M }) { mut v =>
+                        v.row("status", ui.Box { w: .Fixed(COL_STATUS), gap: GAP_S, align: .Center }) { mut v =>
+                            mark(mut v, "mark", shape, rgb)
+                            v.text_box("t", j.status, .Fill, .Hug, strong(mut v, rgb))
+                        }
+                        v.text_box("host", j.host, .Fixed(COL_HOST), .Hug, body(mut v, p))
+                        v.text_box("src", j.source, .Fixed(COL_SOURCE), .Hug, body(mut v, p))
+                        v.col("what", ui.Box { gap: GAP_XS }) { mut v =>
+                            v.text_box("name", j.name, .Fill, .Hug, body(mut v, p))
+                            if j.overlap != "" { v.text_box("overlap", "Possible overlap: ${j.overlap}", .Fill, .Hug, type_style(mut v, T_SMALL, FACE_TEXT, hue(p, live, p.warn))) }
+                        }
+                        v.text_box("schedule", j.cadence, .Fixed(COL_CADENCE), .Hug, number(mut v, p.muted))
+                        v.text_box("last", j.last, .Fixed(COL_WHEN), .Hug, number(mut v, p.muted))
+                        v.text_box("due", j.due, .Fixed(COL_WHEN), .Hug, number(mut v, if j.problem { hue(p, live, p.bad) } else { p.text }))
+                    }
+                    return
+                }
+                v.row("task", ui.Box { gap: GAP_S }) { mut v =>
+                    mark(mut v, "mark", shape, rgb)
+                    v.col("what", ui.Box { gap: GAP_XS }) { mut v =>
+                        v.text_box("name", j.name, .Fill, .Hug, body(mut v, p))
+                        v.row("info", ui.Box { gap: GAP_S }) { mut v =>
+                            v.text("status", j.status, type_style(mut v, T_SMALL, FACE_STRONG, rgb))
+                            note(mut v, p, "where", "${j.host}, ${j.source}${if j.cadence == "" { "" } else { ", ${j.cadence}" }}")
+                        }
+                        if j.overlap != "" { v.text_box("overlap", "Possible overlap: ${j.overlap}", .Fill, .Hug, type_style(mut v, T_SMALL, FACE_TEXT, hue(p, live, p.warn))) }
+                        v.text_box("time", "Last ${j.last}, ${if j.due == "overdue" { "now overdue" } else { "next ${j.due}" }}", .Fill, .Hug, number(mut v, p.muted))
+                    }
+                }
+            }
+        }
+    }
+}

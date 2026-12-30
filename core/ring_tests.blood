@@ -1,0 +1,163 @@
+/// Unit and zero-allocation tests for `homelab_core.Ring` and `PackedSample`.
+namespace homelab_core.ring_tests
+
+test "PackedSample is 4 bytes and Ring is 3096 bytes" {
+    assert std.mem.size_of<homelab_core.PackedSample>() == 4
+    assert std.mem.size_of<homelab_core.Ring>() == 3096
+}
+
+test "Ring.push stores samples and rejects out-of-range or non-monotonic inputs" {
+    let r = homelab_core.Ring {}
+    assert r.is_empty()
+    assert r.first() is .None
+    assert r.last() is .None
+
+    let t0: i64 = 1_800_000_000
+    r.push(t0, 10, 20, 10)
+    assert !r.is_empty()
+    assert r.len == 1
+    assert r.first() == .Some(homelab_core.Sample { at: t0, cpu: 10, ram: 20 })
+    assert r.last() == .Some(homelab_core.Sample { at: t0, cpu: 10, ram: 20 })
+
+    // Reject invalid CPU/RAM percentages.
+    r.push(t0 + 10, 101, 20, 10)
+    r.push(t0 + 10, 20, 101, 10)
+    assert r.len == 1
+
+    // Reject duplicate and backwards timestamps.
+    r.push(t0, 50, 50, 10)
+    r.push(t0 - 5, 50, 50, 10)
+    assert r.len == 1
+
+    r.push(t0 + 10, 35, 65, 10)
+    assert r.len == 2
+    assert r.get(0) == homelab_core.Sample { at: t0, cpu: 10, ram: 20 }
+    assert r.get(1) == homelab_core.Sample { at: t0 + 10, cpu: 35, ram: 65 }
+}
+
+test "Ring.prune_before drops samples strictly older than min_at" {
+    let r = homelab_core.Ring {}
+    let t0: i64 = 1_800_000_000
+    for i in 0..5 {
+        r.push(t0 + i.to_i64() * 10, i * 10, 50, 10)
+    }
+    assert r.len == 5
+    r.prune_before(t0 + 20)
+    assert r.len == 3
+    assert r.get(0) == homelab_core.Sample { at: t0 + 20, cpu: 20, ram: 50 }
+    assert r.get(2) == homelab_core.Sample { at: t0 + 40, cpu: 40, ram: 50 }
+    r.prune_before(t0 + 100)
+    assert r.is_empty()
+}
+
+test "Ring.rebase handles spans greater than 60000s both by rebasing and resetting" {
+    let r = homelab_core.Ring {}
+    let t0: i64 = 1_800_000_000
+    let large_every: i64 = 100_000
+
+    // Keep oldest inside 60,000s of the new timestamp so push triggers rebase in place.
+    r.push(t0, 10, 20, large_every)
+    r.push(t0 + 40_000, 30, 40, large_every)
+    // Simulate base_at lagging behind oldest by calling rebase earlier.
+    r.rebase(t0 - 25_000)
+    assert r.base_at == t0 - 25_000
+    assert r.get(0) == homelab_core.Sample { at: t0, cpu: 10, ram: 20 }
+    assert r.get(1) == homelab_core.Sample { at: t0 + 40_000, cpu: 30, ram: 40 }
+
+    // Now at - base_at = 70_000 > 60_000, while at - oldest = 45_000 <= 60_000 -> rebases to oldest.
+    r.push(t0 + 45_000, 50, 60, large_every)
+    assert r.base_at == t0
+    assert r.len == 3
+    assert r.get(0) == homelab_core.Sample { at: t0, cpu: 10, ram: 20 }
+    assert r.get(1) == homelab_core.Sample { at: t0 + 40_000, cpu: 30, ram: 40 }
+    assert r.get(2) == homelab_core.Sample { at: t0 + 45_000, cpu: 50, ram: 60 }
+
+    // Now at - oldest = 70_000 > 60_000 -> resets ring to new sample.
+    r.push(t0 + 70_000, 70, 80, large_every)
+    assert r.len == 1
+    assert r.base_at == t0 + 70_000
+    assert r.get(0) == homelab_core.Sample { at: t0 + 70_000, cpu: 70, ram: 80 }
+}
+
+test "Ring wraps around cleanly past RING_CAP" {
+    let r = homelab_core.Ring {}
+    let t0: i64 = 1_800_000_000
+    let total: u64 = 1000
+    for i in 0..total {
+        r.push(t0 + i.to_i64(), i % 101, (i * 2) % 101, 2000)
+    }
+    assert r.len == homelab_core.RING_CAP
+    let first_expected = total - homelab_core.RING_CAP
+    assert r.first() == .Some(homelab_core.Sample {
+        at: t0 + first_expected.to_i64()
+        cpu: first_expected % 101
+        ram: (first_expected * 2) % 101
+    })
+    assert r.last() == .Some(homelab_core.Sample {
+        at: t0 + (total - 1).to_i64()
+        cpu: (total - 1) % 101
+        ram: ((total - 1) * 2) % 101
+    })
+    for i in 0..r.len {
+        let orig = first_expected + i
+        assert r.get(i) == homelab_core.Sample {
+            at: t0 + orig.to_i64()
+            cpu: orig % 101
+            ram: (orig * 2) % 101
+        }
+    }
+}
+
+test "Ring.near binary search finds closest sample within tolerance including wraparound" {
+    let r = homelab_core.Ring {}
+    let t0: i64 = 1_800_000_000
+    assert r.near(t0, 10) is .None
+
+    // Push past RING_CAP so head != 0.
+    for i in 0..800 {
+        r.push(t0 + i.to_i64() * 10, i % 101, 40, 20_000)
+    }
+    let .Some(first_s) = r.first() else { assert false; return }
+    let .Some(last_s) = r.last() else { assert false; return }
+    let first_at = first_s.at
+    // Exact match.
+    assert r.near(first_at + 100, 10) == .Some(homelab_core.Sample { at: first_at + 100, cpu: 42, ram: 40 })
+    // Slightly after -> snaps back.
+    assert r.near(first_at + 103, 10) == .Some(homelab_core.Sample { at: first_at + 100, cpu: 42, ram: 40 })
+    // Slightly before -> snaps forward.
+    assert r.near(first_at + 108, 10) == .Some(homelab_core.Sample { at: first_at + 110, cpu: 43, ram: 40 })
+    // Exact tie prefers earlier sample (matches History.near).
+    assert r.near(first_at + 105, 10) == .Some(homelab_core.Sample { at: first_at + 100, cpu: 42, ram: 40 })
+    // Outside tolerance window.
+    assert r.near(first_at - 10, 10) is .None
+    assert r.near(last_s.at + 10, 10) is .None
+}
+
+test "Ring.to_vec and Ring.from_vec deduplicate, sort, and prune" {
+    let now: i64 = 1_800_000_000
+    let raw: Vec<homelab_core.Sample> = [
+        homelab_core.Sample { at: now - homelab_core.WINDOW_S - 20, cpu: 1, ram: 1 }
+        homelab_core.Sample { at: now + 61, cpu: 2, ram: 2 }
+        homelab_core.Sample { at: now - 10, cpu: 55, ram: 65 }
+        homelab_core.Sample { at: now - 30, cpu: 15, ram: 25 }
+        homelab_core.Sample { at: now - 30, cpu: 99, ram: 99 }
+        homelab_core.Sample { at: now - 20, cpu: 101, ram: 50 }
+    ]
+    let r = homelab_core.Ring.from_vec(raw, now, 10)
+    let out = r.to_vec()
+    assert out.len() == 2
+    assert out[0] == homelab_core.Sample { at: now - 30, cpu: 15, ram: 25 }
+    assert out[1] == homelab_core.Sample { at: now - 10, cpu: 55, ram: 65 }
+}
+
+test "1000 Ring.push calls perform zero heap allocations" {
+    let r = homelab_core.Ring {}
+    let t0: i64 = 1_800_000_000
+    let before = std.perf.heap_allocs()
+    for i in 0..1000 {
+        r.push(t0 + i.to_i64() * 5, i % 101, (i * 3) % 101, 5)
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert r.len > 0
+}

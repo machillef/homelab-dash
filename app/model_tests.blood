@@ -1,0 +1,354 @@
+/// Parsing on answers recorded from the real server (titles replaced), plus the empty, broken
+/// and unreachable cases.
+namespace homelab.tests
+
+fn recorded(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("app/recorded/$name.txt")? }
+
+fn output(code: u8, stdout: str, stderr: str) -> std.sys.Output {
+    std.sys.Output { status: .Code { code }, stdout: stdout.clone(), stderr: stderr.clone() }
+}
+
+fn why<T>(move r: Result<T, homelab.Bad>) -> str { match move r { .Ok(_) => "", .Err(b) => b.why.clone() } }
+
+test "k3s: nodes, pod count and only the unhealthy pods" {
+    provide { std.sys.SystemFs } {
+        let k = homelab.parse_k3s(recorded("k3s")?)?
+        assert k.nodes.len() == 1 && k.nodes[0].name == "ubuntu-containers" && k.nodes[0].status == "Ready"
+        assert k.nodes[0].version == "v1.36.2+k3s1"
+        assert k.pods == 25 && k.sick.len() == 0
+    }
+    let node = "n1   NotReady   <none>   3d   v1.36.2\n"
+    let k = homelab.parse_k3s("$node@@--@@\na x-1 0/1 CrashLoopBackOff 12 (2m ago) 1d\na x-2 1/2 Running 0 1d\na x-3 0/1 Completed 0 1d\na x-4 0/1 Pending 0 1d\na x-5 2/2 Running 3 (3d ago) 9d\na x-6 1/1 Terminating 0 1d\n")?
+    assert k.pods == 6 && k.sick.len() == 4 && k.nodes[0].status == "NotReady"
+    assert k.sick[0].name == "x-1" && k.sick[0].status == "CrashLoopBackOff" && k.sick[0].restarts == "12"
+    assert k.sick[1].name == "x-2" && k.sick[2].name == "x-4" && k.sick[3].name == "x-6"
+}
+
+test "k3s: no pods is an answer, no nodes and cut-off text are not" {
+    assert homelab.parse_k3s("n1 Ready cp 3d v1\n@@--@@\n")?.pods == 0
+    assert why(try homelab.parse_k3s("@@--@@\n")) == "kubectl listed no nodes"
+    assert why(try homelab.parse_k3s("n1 Ready cp 3d v1\n")).contains("Expected 2 parts")
+    assert why(try homelab.parse_k3s("")).contains("Expected 2 parts")
+    assert why(try homelab.parse_k3s("n1 Ready cp 3d v1\n@@--@@\nhalf a-line\n")).contains("Unexpected pod line")
+}
+
+test "services: units, and other failed units grouped by template" {
+    provide { std.sys.SystemFs } {
+        let s = homelab.parse_services(recorded("services")?)?
+        assert s.units.len() == 13
+        for u in s.units { assert u.up() && u.since > 1_700_000_000 }
+        assert s.units[0].name == "k3s" && s.units[5].name == "t3code"
+        let n: u64 = 0
+        for g in s.failed { n += g.count; if g.name == "stocks-retention-proc@" { assert g.count == 30 } }
+        assert s.failed.len() == 3 && n == 32
+        // The second server mostly watches timers, which keep their suffix and rest in "waiting".
+        let t = homelab.parse_services(recorded("services2")?)?
+        assert t.units.len() == 8 && t.failed.len() == 0 && t.units[2].name == "t3code" && t.units[2].sub == "running"
+        let timers = ["mnimi.timer", "blood-update.timer", "estate-sync.timer", "wiki-autosync.timer", "browse-firefox.timer"]
+        for i in 0..5 { let u = t.units[i + 3]; assert u.name == timers[i] && u.up() && u.sub == "waiting" && u.since == 1797900002 }
+    }
+    let two = "Id=a.service\nLoadState=loaded\nActiveState=failed\nSubState=failed\nActiveEnterTimestamp=\n"
+    let gone = "Id=b.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nActiveEnterTimestamp=\n"
+    let s = homelab.parse_services("$two@@--@@\n$gone@@--@@\na.service loaded failed failed A\nz.service loaded failed failed Z\n")?
+    assert !s.units[0].up() && s.units[0].since == 0 && s.units[1].load == "not-found"
+    // A watched unit is not repeated under the other failed ones.
+    assert s.failed.len() == 1 && s.failed[0].name == "z"
+    assert why(try homelab.parse_services("@@--@@\n@@--@@\n")) == "systemctl listed no services"
+    assert why(try homelab.parse_services("garbage\n")).contains("Expected 3 parts")
+}
+
+test "hermes: gateway, connections and tasks" {
+    provide { std.sys.SystemFs } {
+        let h = homelab.parse_hermes(recorded("hermes")?)?
+        assert h.gateway.up() && h.gateway.since == 1797892740 && h.version == "1.0.8"
+        assert h.links.len() == 2 && h.links[0].name == "discord" && h.links[0].state == "connected"
+        assert h.tasks.len() == 0 && h.waiting + h.blocked == 4 && h.agents == 0
+    }
+    let up = "Id=hermes-gateway.service\nLoadState=loaded\nActiveState=active\nSubState=running\nActiveEnterTimestamp=@5\n@@--@@\n"
+    let state = "{\"active_agents\":2,\"platforms\":{\"discord\":{\"state\":\"retrying\"}}}\n@@--@@\n"
+    let h = homelab.parse_hermes("$up$state[{\"title\":\"T\",\"assignee\":null,\"status\":\"running\",\"started_at\":null}]\n")?
+    assert h.agents == 2 && h.links[0].state == "retrying" && h.tasks.len() == 1 && h.tasks[0].assignee is .None
+    // No rows: sqlite prints nothing.
+    assert homelab.parse_hermes("$up$state")?.tasks.len() == 0
+    assert why(try homelab.parse_hermes("$up{half\n@@--@@\n")).contains("gateway_state.json")
+    assert why(try homelab.parse_hermes("$up${state}Error: no such table\n")).contains("task board")
+}
+
+test "hermes: a dead gateway's leftover state file is not believed" {
+    let down = "Id=hermes-gateway.service\nLoadState=loaded\nActiveState=failed\nSubState=failed\nActiveEnterTimestamp=\n@@--@@\n"
+    let h = homelab.parse_hermes("$down{\"active_agents\":3,\"platforms\":{\"discord\":{\"state\":\"connected\"}}}\n@@--@@\n")?
+    assert !h.gateway.up() && h.links.len() == 0 && h.agents == 0
+}
+
+test "threads: running, failed, none and nonsense" {
+    provide { std.sys.SystemFs } {
+        let t = homelab.parse_threads(recorded("threads")?)?
+        assert t.running.len() == 3 && t.failed.len() == 2
+        assert t.running[0].title == "Task 1: δοκιμή" && t.running[0].at == 1797976896
+    }
+    let none = homelab.parse_threads("\n")?
+    assert none.running.len() == 0 && none.failed.len() == 0
+    assert why(try homelab.parse_threads("Error: database is locked")).contains("expected JSON")
+    assert why(try homelab.parse_threads("[{\"title\":\"x\",\"status\":\"running\",\"at\":\"soon\"}]")).contains("unreadable time")
+}
+
+test "machine: load, memory, uptime and one row per disk" {
+    provide { std.sys.SystemFs } {
+        let m = homelab.parse_machine(recorded("machine")?)?
+        assert m.cores == 12 && m.load1 == 16.05 && m.uptime_s == 277066
+        assert m.mem_total == 23818360 * 1024 && m.swap_free == 6510628 * 1024
+        assert m.disks.len() == 3 && m.disks[0].mount == "/" && m.disks[0].percent() == 85 && m.disks[1].percent() == 14
+        assert m.disks[0].level() is .Warn && m.load_level() is .Good
+    }
+    let head = "0.5 0.4 0.3 1/2 3\n4\n60.5 1.0\nMemTotal: 1000 kB\nMemAvailable: 400 kB\n@@--@@\n"
+    let m = homelab.parse_machine("${head}Filesystem Type 1-blocks Used Available Capacity Mounted\n/dev/a btrfs 100 40 60 40% /\n/dev/a btrfs 100 40 60 40% /home\nApp.AppImage fuse 9 9 0 100% /tmp/x\n")?
+    assert m.disks.len() == 1 && m.disks[0].mount == "/" && m.mem_used() == 600 * 1024
+    assert why(try homelab.parse_machine(head)) == "df listed no disks"
+    assert why(try homelab.parse_machine("x y z\n4\n60\n@@--@@\n")).contains("Load is not a number")
+    assert why(try homelab.parse_machine("")).contains("Expected 2 parts")
+}
+
+test "answers: ssh failure, remote failure, timeout and success read differently" {
+    let ssh = homelab.answer(output(255, "", "\nssh: connect to host 10.0.0.9 port 22: No route to host\r\n"), "box")
+    assert ssh is .Err(e) && e == "Cannot reach box: ssh: connect to host 10.0.0.9 port 22: No route to host"
+    let kube = homelab.answer(output(1, "", "E1222 noise\nThe connection to the server 127.0.0.1:6443 was refused\n"), "box")
+    assert kube is .Err(e) && e == "The check failed: The connection to the server 127.0.0.1:6443 was refused"
+    let slow = homelab.answer(std.sys.Output { status: .Signal { number: 9 }, stdout: "", stderr: "", timed_out: true }, "box")
+    assert slow is .Err(e) && e == "No answer from box within 8 seconds"
+    assert homelab.answer(output(3, "half", ""), "") is .Err(e) && e == "The check failed with exit code 3"
+    assert homelab.answer(output(0, "all", "warning"), "box") is .Ok(t) && t == "all"
+}
+
+test "every check lands in its own panel, also when its text makes no sense" {
+    let l = homelab.Lab { host: "box", second: "mini", every: 10, now: 100 }
+    for i in 0..14 { l.take(homelab.read_answer(i, output(0, "nonsense", ""), "box", "mini"), 100) }
+    for e in [l.local.error.clone(), l.local_threads.error.clone(), l.server.error.clone(), l.services.error.clone(), l.hermes.error.clone(), l.k3s.error.clone(), l.server_threads.error.clone(), l.second_machine.error.clone(), l.second_services.error.clone(), l.second_threads.error.clone()] {
+        assert e.starts_with("Unexpected answer. ")
+    }
+    assert l.k3s.error.contains("Expected 2 parts") && l.services.error.contains("Expected 3 parts")
+    assert l.local_services.error.contains("Expected 3 parts")
+    for g in l.grove { assert g.error.contains("Invalid Grove scan") }
+    assert l.issues().len() == 14
+}
+
+test "a feed is waiting, live, late, down and live again" {
+    let f = homelab.Feed.none<u64>()
+    assert f.phase(1000, 10) is .Waiting
+    f.take(.Ok(1), 1000)
+    assert f.phase(1000, 10) is .Live && f.phase(1035, 10) is .Live && f.phase(1036, 10) is .Late
+    f.take(.Err("gone"), 1040)
+    // The old value stays for the dimmed view, with the time it was really read.
+    assert f.phase(1040, 10) is .Down && f.ok_at == 1000 && f.data is .Some(1)
+    f.take(.Ok(2), 1050)
+    assert f.phase(1050, 10) is .Live && f.error == "" && f.data is .Some(2)
+    f.take(.Err(""), 1060)
+    assert f.phase(1060, 10) is .Down
+}
+
+test "issues: old readings raise themselves and never their contents" {
+    let l = homelab.Lab { host: "box", second: "mini", every: 10, now: 100 }
+    assert l.issues().len() == 0 && l.waiting()
+    l.k3s.take(.Ok(homelab.parse_k3s("n1 NotReady cp 3d v1\n@@--@@\na b 0/1 Pending 0 1d\n")?), 100)
+    let live = l.issues()
+    assert live.len() == 2 && live[0].text == "Node n1 is NotReady" && live[1].text == "1 unhealthy pod"
+    l.now = 200
+    let late = l.issues()
+    assert late.len() == 1 && late[0].text == "k3s: reading is old" && late[0].level is .Bad
+}
+
+test "issues: a dead server is one problem, a source failing on a live server is its own" {
+    let l = homelab.Lab { host: "box", second: "mini", every: 10, now: 100 }
+    for i in 2..5 { l.take(homelab.read_answer(i, output(255, "", "No route to host"), "box", "mini"), 100) }
+    let part = l.issues()
+    assert part.len() == 1 && part[0].host == "box" && part[0].text == "Cannot be reached for 3 of 5 checks" && part[0].level is .Bad
+    for i in 5..7 { l.take(homelab.read_answer(i, output(255, "", "No route to host"), "box", "mini"), 100) }
+    let all = l.issues()
+    assert all.len() == 1 && all[0].host == "box" && all[0].text == "Cannot be reached"
+    l.take(homelab.read_answer(5, output(1, "", "kubectl: refused"), "box", "mini"), 100)
+    let two = l.issues()
+    assert two.len() == 2 && two[1].text == "k3s: no answer"
+    let slow = homelab.Lab { host: "box", second: "mini", every: 10, now: 100 }
+    slow.take(.K3s(.Err("No answer from box within 8 seconds")), 100)
+    let one = slow.issues()
+    assert one.len() == 1 && one[0].text == "k3s: no answer"
+}
+
+test "issues: the second server is one problem when it is gone, and named when a unit fails" {
+    let l = homelab.Lab { host: "box", second: "mini", every: 10, now: 100 }
+    for i in 7..9 { l.take(homelab.read_answer(i, output(255, "", "No route to host"), "box", "mini"), 100) }
+    assert l.issues().len() == 2 && l.issues()[0].host == "mini" && l.issues()[0].text == "Metrics: no answer"
+    l.take(homelab.read_answer(9, output(255, "", "No route to host"), "box", "mini"), 100)
+    let gone = l.issues()
+    assert gone.len() == 1 && gone[0].host == "mini" && gone[0].text == "Cannot be reached" && !l.lost()
+    let unit = "Id=t3code.service\nLoadState=loaded\nActiveState=failed\nSubState=failed\nActiveEnterTimestamp=\n"
+    let up = homelab.Lab { host: "box", second: "mini", every: 10, now: 100 }
+    up.take(homelab.read_answer(8, output(0, "@@--@@\n$unit@@--@@\nz.service loaded failed failed Z\n", ""), "box", "mini"), 100)
+    assert up.issues().len() == 2 && up.issues()[0].host == "mini" && up.issues()[0].text == "t3code: failed" && up.issues()[1].text == "1 failed systemd unit: z"
+}
+
+test "CPU excludes guest duplicates and iowait; a reset cannot wrap the counters" {
+    provide { std.sys.SystemFs } {
+        let m = homelab.parse_machine(recorded("machine")?)?
+        assert m.usage is .Some(25) && m.cpu.total == 200 && m.cpu.busy == 45
+        let prev = homelab.Cpu { busy: 10, total: 150 }
+        assert m.cpu.usage(prev) is .Some(70) && prev.usage(m.cpu) is .None
+        let l = homelab.Lab { host: "box", second: "mini", every: 10 }
+        let old = m.clone()
+        old.cpu = prev
+        l.take(.Local(.Ok(move old)), 100)
+        l.take(.Local(.Ok(move m)), 110)
+        assert l.local.data is .Some(machine) && machine.usage is .Some(70)
+    }
+}
+
+test "Grove counts linked checkouts only, largest first, and refuses a partial answer" {
+    let g = homelab.parse_grove("""
+        {"unreadable":1,"folders":200,"checkouts":[
+          {"path":"/main","branch":"main","linked":false,"bytes":400,"locked":false,"broken":false},
+          {"path":"/a","branch":"a","linked":true,"bytes":10,"locked":true,"broken":false},
+          {"path":"/b","branch":"b","linked":true,"bytes":20,"locked":false,"broken":false}]}
+        """)?
+    assert g.bytes == 30 && g.trees.len() == 2 && g.trees[0].path == "/b" && g.unreadable == 1
+    assert why(try homelab.parse_grove("{}")).contains("Grove")
+}
+
+test "disks: a removable drive's long id is shortened, small healthy partitions are minor" {
+    let d = homelab.Disk { mount: "/run/media/me/3642A61142A5D641", used: 90, free: 10, total: 100 }
+    assert d.name() == "3642…D641" && !d.minor()
+    d.mount = "/run/media/me/Backup"; d.used = 10; d.free = 90
+    assert d.name() == "Backup" && d.minor()
+}
+
+test "wording" {
+    assert homelab.span(-3) == "0s" && homelab.span(59) == "59s" && homelab.span(60) == "1m"
+    assert homelab.span(3600) == "1h" && homelab.span(3700) == "1h 1m" && homelab.span(277066) == "3d 4h"
+    assert homelab.size(39513632768) == "36.8 GB" && homelab.size(252714729472) == "235 GB" && homelab.size(266739712) == "254 MB"
+    assert homelab.percent_of(0, 0) == 0 && homelab.percent_of(1, 1000) == 1 && homelab.percent_of(100, 100) == 100
+    let l = homelab.Lab { host: "box", second: "mini", every: 10, zone: 7200 }
+    assert l.clock(0) == "02:00:00"
+}
+
+fn loaded(usage: Option<u64>) -> homelab.Machine {
+    homelab.Machine {
+        usage, load1: 0.5, load5: 0.5, load15: 0.5, cores: 4
+        mem_total: 100, mem_free: 40, swap_total: 0, swap_free: 0, uptime_s: 100, disks: []
+    }
+}
+
+test "history keeps one window of dated readings" {
+    let h = homelab.History {}
+    for i in 0..500 { h.record(loaded(.Some(i % 100)), i.to_i64() * 10, 10) }
+    h.record(loaded(.None), 5000, 10)
+    h.record(loaded(.Some(1)), 4990, 10)
+    let n = h.samples.len()
+    assert h.samples[n - 1].at == 4990 && h.samples[n - 1].cpu == 99 && h.samples[0].at == 4990 - homelab.WINDOW_S - 10
+    // One full hour at 10s intervals plus the leading sample just before the window edge.
+    assert n == 362 && homelab.MAX_PLOT_SEGMENTS * 2 <= ui.canvas.CTX_TRIS
+}
+
+test "plot_indices downsamples 1h history to <= 60 segments while preserving CPU peaks" {
+    let samples: Vec<homelab.Sample> = []
+    for i in 0..361 {
+        let cpu = if i == 123 { 99u64 } else { 20 + (i % 15) }
+        samples.push(homelab.Sample { at: i.to_i64() * 10, cpu, ram: 40 })
+    }
+    let pts = homelab.plot_indices(samples)
+    assert pts.len == homelab.MAX_PLOT_SEGMENTS + 1
+    assert pts.idx[0] == 0 && pts.idx[pts.len - 1] == 360
+    let saw_peak = false
+    for i in 0..pts.len {
+        if i > 0 { assert pts.idx[i] > pts.idx[i - 1] }
+        if pts.idx[i] == 123 { saw_peak = true }
+    }
+    assert saw_peak
+}
+
+test "recording a full 1h history for 3 machines stays under 64 KB" {
+    let h0 = homelab.History {}
+    let h1 = homelab.History {}
+    let h2 = homelab.History {}
+    let allocs0 = std.perf.heap_allocs()
+    let bytes0 = std.perf.heap_bytes()
+    for i in 0..361 {
+        let at = i.to_i64() * 10
+        h0.record(loaded(.Some(10 + i % 40)), at, 10)
+        h1.record(loaded(.Some(30 + i % 50)), at, 10)
+        h2.record(loaded(.Some(5 + i % 20)), at, 10)
+    }
+    let bytes_used = std.perf.heap_bytes() - bytes0
+    let allocs_used = std.perf.heap_allocs() - allocs0
+    assert h0.samples.len() == 361 && h1.samples.len() == 361 && h2.samples.len() == 361
+    if std.perf.steps() == 0 {
+        // Measured on native: 26,088 bytes (3 allocs) for 361 samples x 3 hosts.
+        assert bytes_used < 64 * 1024
+        assert allocs_used <= 3
+    }
+    // Second hour (steady-state sliding window) performs zero additional allocations.
+    let allocs1 = std.perf.heap_allocs()
+    let bytes1 = std.perf.heap_bytes()
+    for i in 361..722 {
+        let at = i.to_i64() * 10
+        h0.record(loaded(.Some(10 + i % 40)), at, 10)
+        h1.record(loaded(.Some(30 + i % 50)), at, 10)
+        h2.record(loaded(.Some(5 + i % 20)), at, 10)
+    }
+    assert h0.samples.len() == 362 && h1.samples.len() == 362 && h2.samples.len() == 362
+    if std.perf.steps() == 0 {
+        assert std.perf.heap_allocs() == allocs1
+        assert std.perf.heap_bytes() == bytes1
+    }
+}
+
+test "a picked moment finds the nearest reading and never bridges a silence" {
+    let h = homelab.History {}
+    for at in [100i64, 111, 120, 300] { h.record(loaded(.Some(50)), at, 10) }
+    assert h.near(110, 10) is .Some(s) && s.at == 111
+    assert h.near(200, 10) is .None && h.near(296, 10) is .Some(_)
+}
+
+test "arrow keys walk into the past and back out" {
+    let l = homelab.demo_lab("box", "mini", 1797977100)
+    l.apply(.ScrubBy(-1))
+    assert l.scrub is .None
+    l.apply(.ScrubBy(1))
+    l.apply(.ScrubBy(1))
+    assert l.scrub == .Some(2) && l.picked() == .Some(l.newest() - 20)
+    for _ in 0..100 { l.apply(.ScrubBy(1)) }
+    assert l.scrub == .Some(l.span() / 10)
+    // A full 1-hour lab walks all the way back to 360 rounds (1h ago).
+    let full_1h = l.clone()
+    let base = l.newest() - homelab.WINDOW_S
+    for j in 0..3 {
+        let s: Vec<homelab.Sample> = []
+        for i in 0..361 { s.push(homelab.Sample { at: base + i.to_i64() * 10, cpu: 20 + (i % 50), ram: 40 }) }
+        full_1h.history[j].samples = move s
+    }
+    assert full_1h.span() == homelab.WINDOW_S
+    for _ in 0..400 { full_1h.apply(.ScrubBy(1)) }
+    assert full_1h.scrub == .Some(homelab.WINDOW_S / 10)
+    l.apply(.Select(.Services))
+    assert l.scrub is .None && l.tab is .Services
+    let empty = homelab.Lab { host: "box", second: "mini", every: 10, now: 100 }
+    empty.apply(.ScrubBy(1))
+    assert empty.scrub is .None
+}
+
+test "parse_metrics_light handles single sample, delta, and missing fields" {
+    let one = "MemTotal:       16384000 kB\nMemAvailable:   12288000 kB\ncpu  100 0 50 800 50 0 0 0"
+    let m1 = homelab.parse_metrics_light(one)?
+    assert m1.usage is .None
+    assert m1.mem_total == 16384000 * 1024
+    assert m1.mem_free == 12288000 * 1024
+    assert m1.cpu.total == 1000 && m1.cpu.busy == 150
+
+    let two = "MemTotal:       16384000 kB\nMemAvailable:   12288000 kB\ncpu  100 0 50 800 50 0 0 0\ncpu  120 0 60 850 70 0 0 0"
+    let m2 = homelab.parse_metrics_light(two)?
+    assert m2.usage == .Some(30)
+    assert m2.cpu.total == 1100 && m2.cpu.busy == 180
+
+    let no_mem = "MemAvailable:   12288000 kB\ncpu  100 0 50 800 50 0 0 0"
+    assert why(try homelab.parse_metrics_light(no_mem)) == "Invalid lightweight metrics reading"
+
+    let no_cpu = "MemTotal:       16384000 kB\nMemAvailable:   12288000 kB"
+    assert why(try homelab.parse_metrics_light(no_cpu)) == "Invalid lightweight metrics reading"
+}

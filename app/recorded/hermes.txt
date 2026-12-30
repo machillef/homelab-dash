@@ -1,0 +1,12 @@
+Id=hermes-gateway.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797892740
+@@--@@
+{"pid":3552457,"kind":"hermes-gateway","argv":[],"start_time":19267669,"gateway_state":"running","exit_reason":null,"platforms":{"discord":{"state":"connected","error_code":null,"error_message":null,"updated_at":"2026-12-22T01:26:33.281511+00:00","needs_attention":false,"retrying_since":null,"writer_pid":3552457,"writer_start_time":19267669,"listener_base":null},"feishu":{"state":"connected","error_code":null,"error_message":null,"updated_at":"2026-08-27T09:13:50.443871+00:00","writer_pid":3400539,"writer_start_time":102785469},"ermoulis:discord":{"state":"connected","error_code":null,"error_message":null,"needs_attention":false,"retrying_since":null,"listener_base":null,"updated_at":"2026-12-21T22:39:56.385223+00:00","writer_pid":3552457,"writer_start_time":19267669}},"updated_at":"2026-12-22T22:05:08.887619+00:00","restart_requested":false,"active_agents":0,"served_profiles":["default"],"code_sha":"a6a705983d77be85fa50121eb5f7768f4f6c321d","code_version":"1.0.8","session_store":{"status":"ok"},"multiplex_standalone_reason":null,"active_work":null,"parked_profiles":{}}
+@@--@@
+[{"title":"Task 1: δοκιμή","assignee":"product-qa","status":"blocked","started_at":1795085235},
+{"title":"Task 2: δοκιμή","assignee":"product-qa","status":"blocked","started_at":1795043906},
+{"title":"Task 3: δοκιμή","assignee":"product-qa","status":"blocked","started_at":1794685363},
+{"title":"Task 4: δοκιμή","assignee":"product-qa","status":"triage","started_at":1794339016}]

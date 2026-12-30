@@ -1,0 +1,14 @@
+[Unit]
+Description=Home Lab Dashboard background telemetry collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/homelab-dash/homelab-collector --daemon
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=default.target

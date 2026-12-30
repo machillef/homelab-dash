@@ -1,0 +1,86 @@
+/// Which palette wins, and what a theme file may do.
+namespace homelab.theme_tests
+
+const OMARCHY: str = "mode = \"dark\"\naccent = \"#8FBC8F\"\nbackground = \"#1a2125\"\nforeground = \"#c9d1d9\"\ngreen = \"#8FBC8F\"\nblue = \"#4ECDC4\"\nmagenta = \"#c39bd3\"\nyellow = \"#F39C12\"\nred = \"#ff6b81\"\n"
+
+fn chosen(follow: homelab.Follow, demo: bool, own: Option<str>) -> homelab.Palette { homelab.choose_palette(follow, demo, false, own, .Some(OMARCHY)) }
+
+test "precedence: command line, own file, Omarchy, built-in" {
+    let builtin = homelab.Palette.builtin(false)
+    assert chosen(.Auto, false, .None).panel == 0x1a2125
+    assert chosen(.Off, false, .Some("follow_omarchy = true")) == builtin
+    assert chosen(.Auto, false, .Some("follow_omarchy = false")) == builtin
+    assert chosen(.On, false, .Some("follow_omarchy = false")).panel == 0x1a2125
+    assert chosen(.Auto, true, .None) == builtin && chosen(.On, true, .None).panel == 0x1a2125
+}
+
+test "an own file adds to Omarchy only when it follows" {
+    let on_top = chosen(.Auto, false, .Some("follow_omarchy = true # mine\nblue = \"#ffffff\""))
+    assert on_top.panel == 0x1a2125 && on_top.cpu == 0xffffff
+    let alone = chosen(.Auto, false, .Some("blue = \"#ffffff\""))
+    assert alone.panel == homelab.Palette.builtin(false).panel && alone.cpu == 0xffffff
+}
+
+test "bad and missing themes fall back" {
+    let builtin = homelab.Palette.builtin(false)
+    for text in ["", "# nothing", "background = \"#zzzzzz\"\nforeground = \"#ffffff\"", "background = \"#ffffff\"", "background = \"#ffffff\"\nforeground = \"#fefefe\""] {
+        assert homelab.choose_palette(.Auto, false, false, .None, .Some(text.clone())) == builtin
+    }
+    assert homelab.choose_palette(.Auto, false, false, .None, .None) == builtin
+}
+
+test "named keys beat ANSI keys in any order, and mode is honored" {
+    let s = homelab.parse_theme("red = \"#aa0000\"\ncolor1 = \"#00aa00\"\ncolor2 = \"#00bb00\"\nmode = \"light\"").seed
+    assert s.red == .Some(0xaa0000) && s.green == .Some(0x00bb00) && s.light == .Some(true)
+    let day = homelab.choose_palette(.Auto, false, false, .None, .Some("mode = \"light\"\nbackground = \"#eff1f5\"\nforeground = \"#4c4f69\""))
+    assert day.light && day.theme() is ui.tokens.Theme.Light
+    // Without a mode the background decides.
+    assert homelab.choose_palette(.Auto, false, false, .None, .Some("background = \"#eff1f5\"\nforeground = \"#4c4f69\"")).light
+}
+
+test "the built-in palettes derive and differ" {
+    assert homelab.derive(homelab.Seed.dark()) is .Some(_) && homelab.derive(homelab.Seed.day()) is .Some(_)
+    assert !homelab.Palette.builtin(false).light && homelab.Palette.builtin(true).light
+}
+
+test "a good ink stays as the theme wrote it and a faint one moves only as far as needed" {
+    assert homelab.readable(0xffffff, 0x101010) == 0xffffff
+    let c = homelab.readable(0x5a2020, 0x202020)
+    assert homelab.contrast(c, 0x202020) >= 4.5 && homelab.contrast(c, 0x202020) < 5.4
+}
+
+test "stat_theme tracks existence, size, and state-over-config fallback" {
+    let dir = "/tmp/homelab-theme-stat-test"
+    let own = "$dir/theme.toml"
+    let state = "$dir/state-colors.toml"
+    let config = "$dir/config-colors.toml"
+    let paths = homelab.ThemePaths { own: own.clone(), state: state.clone(), config: config.clone() }
+    provide { std.sys.SystemFs } {
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+        let missing = homelab.stat_theme(paths)
+        assert !missing.own.exists && !missing.state.exists && !missing.config.exists
+        let made: Option<()> = try std.sys.Fs.make_dir_all(dir)
+        assert made is .Some(_)
+        let s1 = "blue = \"#112233\"\n"
+        let w1: Option<()> = try std.sys.Fs.write(own, std.bytes.of_str(s1))
+        assert w1 is .Some(_)
+        let created = homelab.stat_theme(paths)
+        assert created.own.exists && created.own.len == s1.len()
+        assert created != missing
+        let s2 = "blue = \"#112233\"\nred = \"#445566\"\n"
+        let w2: Option<()> = try std.sys.Fs.write(own, std.bytes.of_str(s2))
+        assert w2 is .Some(_)
+        let updated = homelab.stat_theme(paths)
+        assert updated.own.exists && updated.own.len == s2.len()
+        assert updated != created
+        let wc: Option<()> = try std.sys.Fs.write(config, std.bytes.of_str(OMARCHY))
+        assert wc is .Some(_)
+        let with_config = homelab.stat_theme(paths)
+        assert !with_config.state.exists && with_config.config.exists
+        let ws: Option<()> = try std.sys.Fs.write(state, std.bytes.of_str(OMARCHY))
+        assert ws is .Some(_)
+        let with_state = homelab.stat_theme(paths)
+        assert with_state.state.exists && !with_state.config.exists
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+    }
+}

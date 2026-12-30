@@ -1,0 +1,178 @@
+/// Fixed-capacity packed sample ring buffer (3,096 B/host, zero steady-state heap allocations).
+namespace homelab_core
+
+pub const WINDOW_S: i64 = 3600
+pub const RING_CAP: u64 = 768
+pub const MAX_STORED_SAMPLES: u64 = 750
+
+const REBASE_MAX_DT: i64 = 60000
+
+/// Exact 4-byte packed sample: seconds offset from `Ring.base_at`, CPU%, RAM%.
+@repr(C, nopad)
+@derive(Copy, Eq)
+pub struct PackedSample {
+    pub dt: u16 = 0
+    pub cpu: u8 = 0
+    pub ram: u8 = 0
+}
+
+/// Unpacked sample for convenient callers.
+@derive(Copy, Eq)
+pub struct Sample {
+    pub at: i64
+    pub cpu: u64
+    pub ram: u64
+}
+
+/// Fixed-capacity ring buffer (3,096 B/host, zero steady-state heap allocations).
+pub struct Ring {
+    pub base_at: i64 = 0
+    pub head: u64 = 0
+    pub len: u64 = 0
+    pub data: [PackedSample; 768] = [PackedSample {}; 768]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Ring.is_empty(r: Ring) -> bool {
+    r.len == 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Ring.get(r: Ring, idx: u64) -> Sample {
+    let p = r.data[(r.head + idx) % RING_CAP]
+    Sample { at: r.base_at + p.dt.to_i64(), cpu: p.cpu.to_u64(), ram: p.ram.to_u64() }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Ring.last(r: Ring) -> Option<Sample> {
+    if r.len == 0 { return .None }
+    .Some(r.get(r.len - 1))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Ring.first(r: Ring) -> Option<Sample> {
+    if r.len == 0 { return .None }
+    .Some(r.get(0))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Ring.prune_before(mut r: Ring, min_at: i64) {
+    while r.len > 0 && r.base_at + r.data[r.head].dt.to_i64() < min_at {
+        r.head = (r.head + 1) % RING_CAP
+        r.len -= 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Ring.rebase(mut r: Ring, new_base: i64) {
+    let i: u64 = 0
+    while i < r.len {
+        let slot = (r.head + i) % RING_CAP
+        let abs_at = r.base_at + r.data[slot].dt.to_i64()
+        r.data[slot].dt = (abs_at - new_base).to_u16()
+        i += 1
+    }
+    r.base_at = new_base
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Ring.push(mut r: Ring, at: i64, cpu: u64, ram: u64, every: i64) {
+    if cpu > 100 || ram > 100 { return }
+    if r.len > 0 {
+        let last_slot = (r.head + r.len - 1) % RING_CAP
+        if at <= r.base_at + r.data[last_slot].dt.to_i64() { return }
+    }
+    r.prune_before(at - WINDOW_S - every)
+    if r.len == 0 {
+        r.base_at = at
+        r.head = 0
+    } else if at < r.base_at || at - r.base_at > REBASE_MAX_DT {
+        let oldest = r.base_at + r.data[r.head].dt.to_i64()
+        if at - oldest > REBASE_MAX_DT {
+            r.len = 0
+            r.head = 0
+            r.base_at = at
+        } else {
+            r.rebase(oldest)
+        }
+    }
+    if r.len == RING_CAP {
+        r.head = (r.head + 1) % RING_CAP
+        r.len -= 1
+    }
+    let write_slot = (r.head + r.len) % RING_CAP
+    r.data[write_slot] = PackedSample {
+        dt: (at - r.base_at).to_u16()
+        cpu: cpu.to_u8()
+        ram: ram.to_u8()
+    }
+    r.len += 1
+}
+
+/// O(log N) binary search returning the sample closest to `at` within `every / 2 + 1` seconds.
+@budget(max_heap_allocs: 0)
+pub fn Ring.near(r: Ring, at: i64, every: i64) -> Option<Sample> {
+    if r.len == 0 { return .None }
+    let tol = every / 2 + 1
+    let lo: u64 = 0
+    let hi: u64 = r.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let s_at = r.base_at + r.data[(r.head + mid) % RING_CAP].dt.to_i64()
+        if s_at < at {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let best_idx: u64 = if lo < r.len { lo } else { lo - 1 }
+    let best_at = r.base_at + r.data[(r.head + best_idx) % RING_CAP].dt.to_i64()
+    let best_dist = if best_at >= at { best_at - at } else { at - best_at }
+    if lo > 0 {
+        let prev_idx = lo - 1
+        let prev_at = r.base_at + r.data[(r.head + prev_idx) % RING_CAP].dt.to_i64()
+        let prev_dist = if prev_at >= at { prev_at - at } else { at - prev_at }
+        if prev_dist <= best_dist {
+            best_idx = prev_idx
+            best_dist = prev_dist
+        }
+    }
+    if best_dist > tol { return .None }
+    .Some(r.get(best_idx))
+}
+
+pub fn Ring.to_vec(r: Ring) -> Vec<Sample> {
+    let out: Vec<Sample> = Vec.with_capacity<Sample>(r.len)
+    let i: u64 = 0
+    while i < r.len {
+        out.push(r.get(i))
+        i += 1
+    }
+    out
+}
+
+pub fn Ring.from_vec(samples: Vec<Sample>, now: i64, every: i64) -> Ring {
+    let lo = now - WINDOW_S - every
+    let hi = now + 60
+    let valid: Vec<Sample> = []
+    for s in samples {
+        if s.at >= lo && s.at <= hi && s.cpu <= 100 && s.ram <= 100 {
+            valid.push(s)
+        }
+    }
+    valid.sort_by { a, b => a.at.cmp(b.at) }
+    let dedup: Vec<Sample> = []
+    for s in valid {
+        if dedup.len() > 0 && s.at <= dedup[dedup.len() - 1].at { continue }
+        dedup.push(s)
+    }
+    let start: u64 = if dedup.len() > MAX_STORED_SAMPLES { dedup.len() - MAX_STORED_SAMPLES } else { 0 }
+    let ring = Ring {}
+    let i = start
+    while i < dedup.len() {
+        let s = dedup[i]
+        ring.push(s.at, s.cpu, s.ram, every)
+        i += 1
+    }
+    ring
+}

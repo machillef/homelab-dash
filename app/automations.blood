@@ -1,0 +1,228 @@
+/// Pure-Blood, read-only automations collector and parser for systemd timers, crontab, and k3s CronJobs.
+namespace homelab
+
+fn auto_words(line: str) -> Vec<str> {
+    line.replace("\r", "").replace("\t", " ").split(" ").filter { w => w != "" }
+}
+
+fn is_duration_part(s: str) -> bool {
+    if s.len() < 2 || s.contains(":") || s.contains("-") { return false }
+    let b = std.bytes.of_str(s)
+    if b[0] < 48u8 || b[0] > 57u8 { return false }
+    for suf in ["year", "years", "month", "months", "week", "weeks", "day", "days", "hour", "hours", "min", "sec", "ms", "us", "y", "w", "d", "h", "m", "s"] {
+        if s.ends_with(suf) { return true }
+    }
+    false
+}
+
+fn cron_basename(token: str) -> str {
+    let segs = token.split("/")
+    segs[segs.len() - 1].clone()
+}
+
+fn parse_timer_line(host_label: str, line: str, failed_units: Vec<str>) -> Option<Job> {
+    let trimmed = line.trim()
+    if trimmed == "" || trimmed == "---USER---" || trimmed == "---FAILED---" { return .None }
+    let w = auto_words(trimmed)
+    if w.len() < 2 { return .None }
+    let timer_idx: Option<u64> = .None
+    let idx = w.len()
+    while idx > 0 {
+        idx -= 1
+        if w[idx].ends_with(".timer") {
+            timer_idx = .Some(idx)
+            break
+        }
+    }
+    let .Some(ti) = timer_idx else { return .None }
+    let timer_name = w[ti].clone()
+    let activates = if ti + 1 < w.len() {
+        w[ti + 1].clone()
+    } else {
+        "${timer_name[0..timer_name.len() - 6]}.service"
+    }
+    let is_failed = failed_units.contains(activates)
+    let due = "-"
+    let last = "-"
+    for k in 0..ti {
+        if k >= 1 && w[k] == "left" {
+            due = if k >= 2 && is_duration_part(w[k - 2]) {
+                "in ${w[k - 2]} ${w[k - 1]}"
+            } else {
+                "in ${w[k - 1]}"
+            }
+        }
+        if k >= 1 && w[k] == "ago" {
+            last = "${w[k - 1]} ago"
+        }
+    }
+    if w[0] == "n/a" { due = "-" }
+    let status = if is_failed { "Failed" } else if due != "-" { "OK" } else { "Idle" }
+    .Some(Job {
+        host: host_label.clone()
+        name: move timer_name
+        source: "Timer"
+        cadence: "systemd"
+        last: move last
+        due: move due
+        status: move status
+        problem: is_failed
+        overlap: ""
+    })
+}
+
+fn parse_cron_line(host_label: str, line: str) -> Option<Job> {
+    let trimmed = line.trim()
+    if trimmed == "" || trimmed.starts_with("#") { return .None }
+    let w = auto_words(trimmed)
+    if w.len() == 0 || w[0].contains("=") { return .None }
+    let cadence = ""
+    let cmd_start = 0u64
+    if trimmed.starts_with("@") {
+        if w.len() < 2 { return .None }
+        cadence = w[0].clone()
+        cmd_start = 1
+    } else if w.len() >= 6 {
+        cadence = "${w[0]} ${w[1]} ${w[2]} ${w[3]} ${w[4]}"
+        cmd_start = 5
+    } else {
+        return .None
+    }
+    // Skip inline KEY=VALUE prefixes so secrets never leak into the displayed job name.
+    while cmd_start < w.len() && w[cmd_start].contains("=") {
+        cmd_start += 1
+    }
+    if cmd_start >= w.len() { return .None }
+    let name = cron_basename(w[cmd_start])
+    if name == "" { return .None }
+    .Some(Job {
+        host: host_label.clone()
+        name: move name
+        source: "Cron"
+        cadence: move cadence
+        last: "-"
+        due: "-"
+        status: "OK"
+        problem: false
+        overlap: ""
+    })
+}
+
+fn parse_k3s_cronjob_line(host_label: str, line: str) -> Option<Job> {
+    let w = auto_words(line.trim())
+    if w.len() < 9 { return .None }
+    let ns = w[0].clone()
+    let cj_name = w[1].clone()
+    let cadence = "${w[2]} ${w[3]} ${w[4]} ${w[5]} ${w[6]}"
+    let status = "OK"
+    for k in 7..w.len() {
+        if w[k] == "True" { status = "Suspended"; break }
+        if w[k] == "False" { status = "OK"; break }
+    }
+    let last_tok = w[w.len() - 2]
+    let last = if last_tok != "<none>" { last_tok.clone() } else { "-" }
+    .Some(Job {
+        host: host_label.clone()
+        name: "$ns/$cj_name"
+        source: "k3s"
+        cadence: move cadence
+        last: move last
+        due: "-"
+        status: move status
+        problem: false
+        overlap: ""
+    })
+}
+
+fn compare_jobs(a: Job, b: Job) -> std.Ordering {
+    if a.problem != b.problem {
+        return if a.problem { .Less } else { .Greater }
+    }
+    let by_host = a.host.cmp(b.host)
+    if !(by_host is .Equal) { return by_host }
+    let by_source = a.source.cmp(b.source)
+    if !(by_source is .Equal) { return by_source }
+    a.name.cmp(b.name)
+}
+
+/// Read-only shell script printing systemd timers/failed units, sanitized crontab, and optional k3s CronJobs separated by `CUT`.
+pub fn automations_script(include_k3s: bool) -> str {
+    let timers = "( systemctl list-timers --all --no-pager --no-legend --plain 2>/dev/null || true; echo \"---USER---\"; systemctl --user list-timers --all --no-pager --no-legend --plain 2>/dev/null || true; echo \"---FAILED---\"; systemctl list-units --failed --plain --no-legend 2>/dev/null || true; systemctl --user list-units --failed --plain --no-legend 2>/dev/null || true )"
+    let cron = "( crontab -l 2>/dev/null | awk 'NF>0 && !/^[[:space:]]*#/ && !/^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=/ { if ($$1 ~ /^@/) { s=$$1; i=2 } else if (NF>=6) { s=$$1 OFS $$2 OFS $$3 OFS $$4 OFS $$5; i=6 } else next; while (i<=NF && $$i ~ /^[A-Za-z_][A-Za-z0-9_]*=/) i++; if (i<=NF) { n=split($$i, a, \"/\"); print s, a[n] } }' || true )"
+    let k3s = if include_k3s {
+        "( kubectl --request-timeout=5s get cronjobs -A --no-headers 2>/dev/null || echo \"__K3S_ERR__\" )"
+    } else {
+        "true"
+    }
+    "$timers && echo $CUT && $cron && echo $CUT && $k3s"
+}
+
+/// Parses one host's 3-part `automations_script` output into `Job` entries.
+pub fn parse_host_automations(host_label: str, text: str) -> Vec<Job> fails { Bad } {
+    let p = text.split("$CUT\n")
+    if p.len() != 3 { fail Bad { why: "Expected 3 parts in automations output" } }
+    let out: Vec<Job> = []
+    let timer_lines: Vec<str> = []
+    let failed_units: Vec<str> = []
+    let in_failed = false
+    for line in p[0].lines() {
+        let trimmed = line.trim()
+        if trimmed == "---FAILED---" {
+            in_failed = true
+            continue
+        }
+        if in_failed {
+            let w = auto_words(trimmed)
+            if w.len() > 0 { failed_units.push(w[0].clone()) }
+        } else {
+            timer_lines.push(trimmed.clone())
+        }
+    }
+    for line in timer_lines {
+        if parse_timer_line(host_label, line, failed_units) is .Some(j) { out.push(move j) }
+    }
+    for line in p[1].lines() {
+        if parse_cron_line(host_label, line) is .Some(j) { out.push(move j) }
+    }
+    if p[2].contains("__K3S_ERR__") {
+        out.push(Job {
+            host: host_label.clone()
+            name: "k3s cronjobs"
+            source: "k3s"
+            cadence: ""
+            last: "-"
+            due: "-"
+            status: "Unreadable"
+            problem: true
+            overlap: ""
+        })
+    } else {
+        for line in p[2].lines() {
+            if parse_k3s_cronjob_line(host_label, line) is .Some(j) { out.push(move j) }
+        }
+    }
+    out
+}
+
+/// Marks duplicate job names on the same host and sorts problems first, then host, source, and name.
+pub fn finalize_automations(move jobs: Vec<Job>) -> Vec<Job> {
+    let dup_flags: Vec<bool> = []
+    for i in 0..jobs.len() {
+        let dup = false
+        for j in 0..jobs.len() {
+            if i != j && jobs[i].host == jobs[j].host && jobs[i].name == jobs[j].name {
+                dup = true
+                break
+            }
+        }
+        dup_flags.push(dup)
+    }
+    for i in 0..jobs.len() {
+        if dup_flags[i] {
+            let host = jobs[i].host.clone()
+            jobs[i].overlap = "Duplicate on $host"
+        }
+    }
+    jobs.sort_by { a, b => compare_jobs(a, b) }
+    jobs
+}

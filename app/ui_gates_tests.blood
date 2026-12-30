@@ -1,0 +1,304 @@
+/// The craft gates: layout, contrast, hover, idle and motion, over every screen, theme and width.
+namespace homelab.ui_gates_tests
+
+const WIDTHS: [f32; 6] = [360.0, 420.0, 800.0, 1159.0, 1160.0, 1320.0]
+const TABS: [homelab.Tab; 5] = [.Issues, .Worktrees, .Services, .Activity, .Automations]
+
+fn demo() -> homelab.Lab { homelab.demo_lab("server-1", "server-2", homelab.DEMO_NOW) }
+
+fn no_answer(why: str) -> str { "Cannot reach server-1: ssh: connect to host server-1 port 22: $why" }
+
+/// Nothing yet, a normal day, a dead server, everything old, a moment in the past, and hard text.
+fn states() -> Vec<(str, homelab.Lab)> {
+    let waiting = homelab.Lab { host: "server-1", second: "server-2", every: 10, now: homelab.DEMO_NOW }
+    let dead = demo()
+    let why = no_answer("No route to host")
+    dead.take(.Server(.Err(why.clone())), dead.now)
+    dead.take(.Services(.Err(why.clone())), dead.now)
+    dead.take(.K3s(.Err(why.clone())), dead.now)
+    dead.take(.Hermes(.Err(why.clone())), dead.now)
+    dead.take(.ServerThreads(.Err(why.clone())), dead.now)
+    dead.take(.Jobs(.Err("No answer within 8 seconds")), dead.now)
+    let old = demo()
+    old.now += 900
+    let past = demo()
+    past.apply(.Scrub(.Some(37)))
+    let hard = demo()
+    if hard.server.data is .Some(m) {
+        let full = m.clone()
+        full.usage = .Some(100)
+        full.load15 = 25.0
+        full.mem_free = full.mem_total / 50
+        full.disks = [
+            homelab.Disk { mount: "/", used: 99, free: 1, total: 5_000_000_000_000 }
+            homelab.Disk { mount: "/run/media/user/0123456789ABCDEF0123", used: 90, free: 10, total: 5_000_000_000_000 }
+            homelab.Disk { mount: "/var/lib/rancher/k3s/storage", used: 3_000_000_000_000, free: 1_900_000_000_000, total: 5_000_000_000_000 }
+            homelab.Disk { mount: "/boot", used: 1, free: 9, total: 10 }
+            homelab.Disk { mount: "/boot/efi", used: 1, free: 9, total: 10 }
+        ]
+        hard.take(.Server(.Ok(move full)), hard.now)
+    }
+    hard.take(.ServerThreads(.Ok(homelab.Threads {
+        running: [homelab.Thread { title: "Ελληνικός τίτλος που συνεχίζει αρκετά ώστε να μη χωράει σε μία στενή στήλη", status: "running", at: hard.now - 999999 }]
+        failed: [homelab.Thread { title: "averyveryverylongtitlewithoutasinglespacethatcouldbreakanywhereatall_and_more", status: "failed", at: hard.now - 5 }]
+    })), hard.now)
+    for i in 0..3 { hard.expanded[i] = true }
+    [("waiting", move waiting), ("demo", demo()), ("dead server", move dead), ("all old", move old), ("past", move past), ("hard", move hard)]
+}
+
+/// Synthetic themes that need repair: faint, monochrome, light with pale inks, and inverted surfaces.
+fn seeds() -> Vec<(str, homelab.Palette)> {
+    let texts = [
+        ("faint", "background = \"#202020\"\nforeground = \"#9a9a9a\"\nred = \"#5a2020\"\ngreen = \"#205a20\"\nyellow = \"#5a5a20\"\nblue = \"#20205a\"\nmagenta = \"#5a205a\"")
+        ("mono light", "mode = \"light\"\nbackground = \"#ffffff\"\ndark_background = \"#f5f5f5\"\nforeground = \"#000000\"\nred = \"#cccccc\"\ngreen = \"#cccccc\"\nyellow = \"#cccccc\"\nblue = \"#cccccc\"\nmagenta = \"#cccccc\"")
+        ("ansi", "background = \"#002b36\"\nforeground = \"#93a1a1\"\ncolor1 = \"#dc322f\"\ncolor2 = \"#859900\"\ncolor3 = \"#b58900\"\ncolor4 = \"#268bd2\"\ncolor5 = \"#d33682\"")
+        ("inverted", "background = \"#000000\"\ndark_background = \"#101010\"\nforeground = \"#ffffff\"\naccent = \"#8d8d8d\"")
+    ]
+    let out: Vec<(str, homelab.Palette)> = [("dark", homelab.Palette.builtin(false)), ("light", homelab.Palette.builtin(true))]
+    for (name, text) in texts { out.push((name.clone(), homelab.derive(homelab.parse_theme(text).seed) ?? homelab.Palette.builtin(false))) }
+    out
+}
+
+fn findings(where_: str, l: homelab.Lab, w: f32) -> str {
+    let (s, sh) = homelab.settled_frame(l, w, 1600.0)
+    assert sh.core.gpu.error is .None && sh.core.fb.runs.len() > 0
+    let theme = l.palette.theme()
+    let fs = homelab.lint_frame(s, theme)
+    ui.lint_contrast(s, ui.ContrastConfig { theme }, mut fs)
+    homelab.describe("$where_ w=$w", fs)
+}
+
+fn sweep(from: u64, to: u64) -> str {
+    let all = states()
+    let out = ""
+    for i in from..to {
+        let l = all[i].1.clone()
+        for tab in TABS {
+            l.tab = tab
+            for w in WIDTHS { out = "$out${findings("${all[i].0} ${homelab.tab_ix(tab)}", l, w)}" }
+        }
+    }
+    out
+}
+
+// Every state on every tab at every width, in parts so they can run side by side.
+test "layout and contrast: waiting and demo" { assert sweep(0, 2) == "" }
+test "layout and contrast: dead server and all old" { assert sweep(2, 4) == "" }
+test "layout and contrast: past and hard text" { assert sweep(4, 6) == "" }
+
+fn themed(from: u64, to: u64) -> str {
+    let (all, looks) = (states(), seeds())
+    let out = ""
+    for k in from..to {
+        for i in [1u64, 2, 3, 5] {
+            let l = all[i].1.clone()
+            l.palette = looks[k].1
+            for tab in TABS {
+                l.tab = tab
+                for w in [420.0f32, 1320.0] { out = "$out${findings("${looks[k].0} ${all[i].0}", l, w)}" }
+            }
+        }
+    }
+    out
+}
+
+test "themes keep layout and contrast: built-in light and faint" { assert themed(1, 3) == "" }
+test "themes keep layout and contrast: mono light and ANSI" { assert themed(3, 5) == "" }
+test "themes keep layout and contrast: inverted" { assert themed(5, 6) == "" }
+
+/// Contrast of the canvas drawings, which the frame lint cannot see.
+test "every ink reads on every surface, and drawings stand out" {
+    let weak = ""
+    for (name, p) in seeds() {
+        for s in [p.page, p.panel, p.hover, p.raised, p.pressed] {
+            for i in [p.text, p.muted, p.store, p.cpu, p.ram, p.good, p.warn, p.bad] {
+                if homelab.contrast(i, s) < 4.5 { weak = "${weak}$name ink $i on $s\n" }
+            }
+        }
+        if homelab.contrast(p.store, p.track) < 3.0 { weak = "${weak}$name healthy disk on its track\n" }
+        if homelab.contrast(p.ram, p.cpu_fill) < 3.0 { weak = "${weak}$name ram over the cpu area\n" }
+        if homelab.contrast(p.cpu, p.cpu_fill) < 3.0 { weak = "${weak}$name cpu over its area\n" }
+    }
+    assert weak == ""
+}
+
+fn bad(_l: homelab.Lab, mut v: ui.View<homelab.Msg>) {
+    let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(20u8, 20u8, 20u8, 1.0)), radius: 12.0, pad: ui.Insets.all(4.0) })
+    v.col("root", ui.Box { style: root }) { mut v =>
+        v.rect("first", ui.Box { h: .Fixed(40.0), style: v.style(ui.Style { bg: .Some(ui.Color.srgb(60u8, 60u8, 60u8, 1.0)), radius: 12.0 }) })
+        v.text("faint", "Faint", v.style(ui.Style { color: .Some(ui.Color.srgb(35u8, 35u8, 35u8, 1.0)) }))
+        let tiny = v.style(ui.Style { bg: .Some(ui.Color.srgb(60u8, 60u8, 60u8, 1.0)), radius: 12.0, font: ui.Font.sized(4.0, 0u8), pad: ui.Insets.all(1.0) })
+        v.button_box("tiny", "Tiny", .Fixed(12.0), .Fixed(9.0), tiny, .ScrubBy(1))
+    }
+}
+
+test "negative control: the gates reject faint, tiny and badly rounded things" {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let s = ui.Scene.new<homelab.Msg>(800.0, 800.0)
+    let _ = s.step_with(demo(), mut sh, ui.OutlineText {}, bad)
+    let text = homelab.describe("", homelab.lint_frame(s, .Dark))
+    assert text.contains("tiny_hit_target") && text.contains("text_below_6pt") && text.contains("concentric_radius")
+    let fs: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(s, ui.ContrastConfig {}, mut fs)
+    assert fs.len() > 0
+}
+
+fn ids() -> Vec<ui.Id> {
+    let out: Vec<ui.Id> = []
+    for (_, id) in homelab.landmarks() { out.push(id) }
+    out
+}
+
+test "hover and choosing any tab move neither the verdict nor a tab, scrolled or not" {
+    let head = ui.key("root").child("head")
+    for w in [420.0f32, 800.0, 1320.0] {
+        let r = homelab.Rig.new(demo(), w, 860.0)
+        let names = ["Issues", "Worktrees", "Services", "Activity", if w < homelab.SMALL_BELOW { "Jobs" } else { "Automations" }]
+        let tabs: Vec<ui.Id> = [head.child("top"), head.child("tabs")]
+        for n in names { tabs.push(head.child("tabs").child(n).child("open")) }
+        let before = ui.snapshot_rects(r.scene, tabs)
+        assert before.len() == 7
+        for i in [4u64, 2, 0, 1, 3, 4, 0] {
+            let .Some(box) = r.scene.rect_of(tabs[i + 2]) else { assert false; return }
+            r.scene.input_with(mut r.lab, ui.Input.Move { x: box.x + 5.0, y: box.y + 5.0 }, homelab.draw, homelab.on_msg)
+            r.send(.Select(TABS[i]))
+            let _ = r.frame()
+            let fs: Vec<ui.LayoutFinding> = []
+            ui.lint_layout_invariance(before, ui.snapshot_rects(r.scene, tabs), 0.01, mut fs)
+            assert homelab.describe("${names[i]} w=$w", fs) == ""
+        }
+    }
+}
+
+test "the pointer picks one moment for every machine and asks for a frame only when it changes" {
+    let r = homelab.Rig.new(demo(), 1320.0, 860.0)
+    let lane = homelab.board_id().child("lane").index(1)
+    let .Some(box) = r.scene.rect_of(lane.child("body").child("plot")) else { assert false; return }
+    let before = ui.snapshot_rects(r.scene, ids())
+    r.scene.input_with(mut r.lab, ui.Input.Move { x: box.x + box.w / 2.0, y: box.y + 20.0 }, homelab.draw, homelab.on_msg)
+    let _ = r.frame()
+    let .Some(k) = r.lab.scrub else { assert false; return }
+    let .Some(at) = r.lab.picked() else { assert false; return }
+    assert k == 30 && r.run(r.lab.clock(at)) is .Some(_)
+    r.settle()
+    r.scene.input_with(mut r.lab, ui.Input.Move { x: box.x + box.w / 2.0 + 0.5, y: box.y + 24.0 }, homelab.draw, homelab.on_msg)
+    assert r.lab.scrub == .Some(k) && r.frame() is ui.engine.FrameKind.Idle
+    let fs: Vec<ui.LayoutFinding> = []
+    ui.lint_layout_invariance(before, ui.snapshot_rects(r.scene, ids()), 0.01, mut fs)
+    assert homelab.describe("picked", fs) == ""
+    r.scene.input_with(mut r.lab, ui.Input.Move { x: 2.0, y: 2.0 }, homelab.draw, homelab.on_msg)
+    assert r.lab.scrub is .None
+}
+
+test "the scene settles, then warm frames allocate nothing and ask for no frame" {
+    for w in [420.0f32, 1320.0] {
+        let r = homelab.Rig.new(demo(), w, 860.0)
+        r.settle()
+        assert !r.scene.wants_frame_now()
+        let before = std.perf.heap_allocs()
+        for _ in 0..60 { assert r.frame() is ui.engine.FrameKind.Idle && !r.scene.wants_frame_now() }
+        assert std.perf.heap_allocs() == before
+    }
+}
+
+fn demo_1h() -> homelab.Lab {
+    let l = demo()
+    let end = l.newest()
+    for j in 0..3 {
+        let s: Vec<homelab.Sample> = []
+        for i in 0..361 {
+            let cpu = if j == 1 && i == 180 { 96u64 } else { 15 + (i * 7 + j * 13) % 55 }
+            let ram = 35 + j * 10 + (i / 30) % 5
+            s.push(homelab.Sample { at: end - (360 - i).to_i64() * 10, cpu, ram })
+        }
+        l.history[j].samples = move s
+    }
+    l
+}
+
+test "a full 1-hour (361-sample x 3-host) lab renders with 0 dropped draws, 0 lint findings and 0 warm-frame allocs" {
+    for w in [420.0f32, 1320.0] {
+        let l = demo_1h()
+        assert l.span() == homelab.WINDOW_S
+        let r = homelab.Rig.new(move l, w, 1600.0)
+        r.settle()
+        assert r.gpu_errors == 0 && !r.scene.wants_frame_now()
+        let dropped = 0u32
+        for rec in r.scene.slab.v.decl.canvases { dropped += rec.dropped }
+        assert dropped == 0u32
+        let theme = r.lab.palette.theme()
+        let fs = homelab.lint_frame(r.scene, theme)
+        ui.lint_contrast(r.scene, ui.ContrastConfig { theme }, mut fs)
+        assert homelab.describe("1h w=$w", fs) == ""
+        let before = std.perf.heap_allocs()
+        for _ in 0..60 { assert r.frame() is ui.engine.FrameKind.Idle && !r.scene.wants_frame_now() }
+        assert std.perf.heap_allocs() == before
+    }
+    // Also verify scrubbed state mid-hour has 0 dropped draws and 0 lint findings.
+    let scrubbed = demo_1h()
+    scrubbed.apply(.Scrub(.Some(180)))
+    let (s, sh) = homelab.settled_frame(scrubbed, 1320.0, 1600.0)
+    assert sh.core.gpu.error is .None
+    let dropped = 0u32
+    for rec in s.slab.v.decl.canvases { dropped += rec.dropped }
+    assert dropped == 0u32
+    let theme = ui.tokens.Theme.Dark
+    let fs = homelab.lint_frame(s, theme)
+    ui.lint_contrast(s, ui.ContrastConfig { theme }, mut fs)
+    assert homelab.describe("1h scrubbed", fs) == ""
+}
+
+test "120 Hz motion trace: budget, overshoot, drift, interruption and pops" {
+    let (ok, checks, report) = homelab.run_motion_trace()
+    assert (if ok { "" } else { report }) == ""
+    assert checks.len() > 20
+}
+
+test "the motion trace fails when something never comes to rest" {
+    let (ok, checks, _) = homelab.run_motion_trace(10)
+    assert !ok && (checks.any { c => c.rule == "M1 rest" && !c.ok && c.measured > 0.0 })
+}
+
+test "the pointer still means the moment under it after readings stop" {
+    let lab = demo()
+    lab.now += 200
+    let r = homelab.Rig.new(move lab, 1320.0, 860.0)
+    assert r.lab.head() == r.lab.newest() + 182
+    let .Some(box) = r.scene.rect_of(homelab.board_id().child("lane").index(1).child("body").child("plot")) else { assert false; return }
+    for share in [0.1f32, 0.5, 0.95] {
+        r.scene.input_with(mut r.lab, ui.Input.Move { x: box.x + (box.w - 4.0) * share, y: box.y + 20.0 }, homelab.draw, homelab.on_msg)
+        let _ = r.frame()
+        let .Some(at) = r.lab.picked() else { assert false; return }
+        let under = r.lab.head().to_f64() - r.lab.span().to_f64() * (1.0 - share.to_f64())
+        assert (at.to_f64() - under).abs() <= 5.1
+        // The last stretch has no readings, so it shows none.
+        assert (r.lab.history[1].near(at, 10) is .None) == (share > 0.9)
+    }
+}
+
+test "trace tells a clean move from an overshoot" {
+    let clean = homelab.trace([0.0, 40.0, 80.0, 99.5, 100.0, 100.0])
+    assert clean.t99 == 3 && clean.reversals == 0 && clean.max_step == 40.0 && clean.past_end == 0.0
+    let over = homelab.trace([0.0, 80.0, 110.0, 100.0, 100.0])
+    assert over.reversals == 1 && over.past_end == 10.0
+}
+
+test "reduced motion lands on the next frame" {
+    let r = homelab.Rig.new(demo(), 420.0, 1400.0)
+    r.scene.prefer(.Reduced)
+    r.send(.Expand(0))
+    let _ = r.frame()
+    let first = r.run("server-2")
+    r.settle()
+    assert first is .Some(a) && r.run("server-2") is .Some(b) && a.1 == b.1
+}
+
+test "views name roles, never colors, sizes or faces" {
+    provide { std.sys.SystemFs } {
+        for line in std.sys.Fs.read_text("app/view.blood")?.lines() {
+            for literal in ["Font.sized(1", "Font.sized(2", "0x", "Color.", "Fixed(1", "Fixed(2", "Fixed(3", "Fixed(4", "Fixed(5", "Fixed(6", "Fixed(7", "Fixed(8", "Fixed(9", "gap: 1", "gap: 2", "radius: 1", "FACE_REGULAR", "FACE_SEMIBOLD"] {
+                assert (if line.contains(literal) { line } else { "" }) == ""
+            }
+        }
+    }
+}

@@ -1,0 +1,161 @@
+/// Atomic persistence and window pruning for machine CPU/RAM sample history.
+namespace homelab
+
+pub const HISTORY_VERSION: u64 = 1
+/// Covers a full 3600s hour at the fastest supported `interval_s = 5` plus margin (3600/5 + 30).
+pub const MAX_STORED_SAMPLES: u64 = 750
+
+@derive(Copy, Eq, std.Json)
+pub struct StoredSample {
+    pub at: i64
+    pub cpu: u64
+    pub ram: u64
+}
+
+@derive(std.Json)
+pub struct MachineHistory {
+    /// Stable machine key (e.g. `"local"`, `"ssh:server-1"`), not a mutable display label.
+    pub name: str
+    pub samples: Vec<StoredSample>
+}
+
+@derive(std.Json)
+pub struct HistoryFile {
+    pub version: u64 = HISTORY_VERSION
+    pub saved_at: i64 = 0
+    pub machines: Vec<MachineHistory> = []
+}
+
+fn empty_histories(count: u64) -> Vec<History> {
+    let out: Vec<History> = []
+    for _ in 0..count { out.push(History {}) }
+    out
+}
+
+fn clean_samples(mut raw: Vec<Sample>) -> Vec<Sample> {
+    raw.sort_by { a, b => a.at.cmp(b.at) }
+    let dedup: Vec<Sample> = []
+    for s in raw {
+        if dedup.len() > 0 && s.at <= dedup[dedup.len() - 1].at { continue }
+        dedup.push(s)
+    }
+    if dedup.len() <= MAX_STORED_SAMPLES { return dedup }
+    let start = dedup.len() - MAX_STORED_SAMPLES
+    let out: Vec<Sample> = []
+    for i in start..dedup.len() { out.push(dedup[i]) }
+    out
+}
+
+pub fn history_path(state_home: str) -> str {
+    homelab_core.history_path(state_home)
+}
+
+/// Encodes sample history keyed by stable machine identifiers (e.g. `"local"`, `"ssh:server-1"`).
+pub fn encode_history(keys: Vec<str>, histories: Vec<History>, now: i64) -> str {
+    let file = HistoryFile { version: HISTORY_VERSION, saved_at: now, machines: [] }
+    let count = std.num.min(keys.len(), histories.len())
+    let lo = now - WINDOW_S - 60
+    let hi = now + 60
+    for i in 0..count {
+        let valid: Vec<StoredSample> = []
+        for s in histories[i].samples {
+            if s.at >= lo && s.at <= hi && s.cpu <= 100 && s.ram <= 100 {
+                valid.push(StoredSample { at: s.at, cpu: s.cpu, ram: s.ram })
+            }
+        }
+        let kept: Vec<StoredSample> = []
+        let start = if valid.len() > MAX_STORED_SAMPLES { valid.len() - MAX_STORED_SAMPLES } else { 0u64 }
+        for j in start..valid.len() { kept.push(valid[j]) }
+        file.machines.push(MachineHistory { name: keys[i].clone(), samples: move kept })
+    }
+    std.json.encode(file)
+}
+
+/// Decodes sample history matching entries by stable machine keys (e.g. `"local"`, `"ssh:server-1"`).
+pub fn decode_history(json_text: str, keys: Vec<str>, now: i64) -> Vec<History> {
+    let out = empty_histories(keys.len())
+    let file = std.json.decode<HistoryFile>(json_text) catch { _ => return out }
+    if file.version != HISTORY_VERSION { return out }
+    let lo = now - WINDOW_S - 60
+    let hi = now + 60
+    for i in 0..keys.len() {
+        let valid: Vec<Sample> = []
+        for m in file.machines {
+            if m.name != keys[i] { continue }
+            for s in m.samples {
+                if s.at >= lo && s.at <= hi && s.cpu <= 100 && s.ram <= 100 {
+                    valid.push(Sample { at: s.at, cpu: s.cpu, ram: s.ram })
+                }
+            }
+            break
+        }
+        out[i].samples = clean_samples(mut valid)
+    }
+    out
+}
+
+pub fn merge_history(mut dst: Vec<History>, src: Vec<History>, now: i64, every: i64) {
+    let count = std.num.min(dst.len(), src.len())
+    let lo = now - WINDOW_S - every
+    let hi = now + 60
+    for i in 0..count {
+        let merged: Vec<Sample> = []
+        for s in dst[i].samples {
+            if s.at >= lo && s.at <= hi && s.cpu <= 100 && s.ram <= 100 { merged.push(s) }
+        }
+        for s in src[i].samples {
+            if s.at >= lo && s.at <= hi && s.cpu <= 100 && s.ram <= 100 { merged.push(s) }
+        }
+        dst[i].samples = clean_samples(mut merged)
+    }
+}
+
+fn histories_to_rings(histories: Vec<History>, now: i64, every: i64) -> Vec<homelab_core.Ring> {
+    let out: Vec<homelab_core.Ring> = []
+    for h in histories {
+        let samples: Vec<homelab_core.Sample> = []
+        for s in h.samples {
+            samples.push(homelab_core.Sample { at: s.at, cpu: s.cpu, ram: s.ram })
+        }
+        out.push(homelab_core.Ring.from_vec(samples, now, every))
+    }
+    out
+}
+
+fn rings_to_histories(rings: Vec<homelab_core.Ring>) -> Vec<History> {
+    let out: Vec<History> = []
+    for r in rings {
+        let samples: Vec<Sample> = []
+        for s in r.to_vec() {
+            samples.push(Sample { at: s.at, cpu: s.cpu, ram: s.ram })
+        }
+        out.push(History { samples: move samples })
+    }
+    out
+}
+
+/// Atomically writes history keyed by stable machine identifiers in HLH1 binary format.
+pub fn save_history(path: str, keys: Vec<str>, histories: Vec<History>, now: i64) -> bool needs { std.sys.Fs } {
+    homelab_core.save_rings(path, keys, histories_to_rings(histories, now, 10), now)
+}
+
+/// Loads history keyed by stable machine identifiers from `path` (migrating legacy JSON if absent).
+pub fn load_history(path: str, keys: Vec<str>, now: i64) -> Vec<History> needs { std.sys.Fs } {
+    rings_to_histories(homelab_core.load_rings(path, keys, now, 10))
+}
+
+/// Under an exclusive RAII sentinel lock on `path`, loads existing history, merges it into
+/// `histories`, and atomically saves the combined result. Returns `false` if locking or writing fails.
+pub fn merge_and_save_history(path: str, keys: Vec<str>, mut histories: Vec<History>, now: i64, every: i64) -> bool needs { std.sys.Fs } {
+    let rings = histories_to_rings(histories, now, every)
+    let ok = homelab_core.merge_and_save_rings(path, keys, mut rings, now, every)
+    let count = std.num.min(histories.len(), rings.len())
+    for i in 0..count {
+        let samples: Vec<Sample> = []
+        for s in rings[i].to_vec() {
+            samples.push(Sample { at: s.at, cpu: s.cpu, ram: s.ram })
+        }
+        histories[i].samples = move samples
+    }
+    ok
+}

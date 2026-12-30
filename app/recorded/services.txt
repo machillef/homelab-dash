@@ -1,0 +1,110 @@
+Id=k3s.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700080
+
+Id=ssh.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700072
+
+Id=smbd.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797920653
+
+Id=tailscaled.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700068
+
+Id=cron.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700072
+@@--@@
+Id=t3code.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700072
+
+Id=cloudflared-t3.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700072
+
+Id=hermes-webapp-relay.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700072
+
+Id=hermes-artifacts.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700072
+
+Id=hermes-money.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700072
+
+Id=redbot.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700242
+
+Id=yt-cipher-proxy.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700072
+
+Id=camofox-browser.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+ActiveEnterTimestamp=@1797700072
+@@--@@
+mnt-cold.mount                                               loaded failed failed Private cold storage on nas-box (encrypted SMB 3.1.1)
+stocks-retention-proc@105-28677-1273652_5469913-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1273652/UID 1000)
+stocks-retention-proc@106-8244-1264465_5468968-1000.service  loaded failed failed Bounded read-only Stocks retention process inspection (PID 1264465/UID 1000)
+stocks-retention-proc@107-8245-1278861_5458436-1000.service  loaded failed failed Bounded read-only Stocks retention process inspection (PID 1278861/UID 1000)
+stocks-retention-proc@108-4143-1286157_5463144-1000.service  loaded failed failed Bounded read-only Stocks retention process inspection (PID 1286157/UID 1000)
+stocks-retention-proc@109-12308-1320687_5510720-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1320687/UID 1000)
+stocks-retention-proc@110-24707-1427338_5625695-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1427338/UID 1000)
+stocks-retention-proc@111-20487-1428587_5633104-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1428587/UID 1000)
+stocks-retention-proc@112-20488-1427338_5625695-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1427338/UID 1000)
+stocks-retention-proc@113-24708-1427338_5625695-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1427338/UID 1000)
+stocks-retention-proc@114-155-1427338_5625695-1000.service   loaded failed failed Bounded read-only Stocks retention process inspection (PID 1427338/UID 1000)
+stocks-retention-proc@115-8246-1432225_5614140-1000.service  loaded failed failed Bounded read-only Stocks retention process inspection (PID 1432225/UID 1000)
+stocks-retention-proc@116-4144-1427338_5625695-1000.service  loaded failed failed Bounded read-only Stocks retention process inspection (PID 1427338/UID 1000)
+stocks-retention-proc@117-4145-1435224_5648576-1000.service  loaded failed failed Bounded read-only Stocks retention process inspection (PID 1435224/UID 1000)
+stocks-retention-proc@118-40965-1435224_5648576-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1435224/UID 1000)
+stocks-retention-proc@119-4146-1438500_5629400-1000.service  loaded failed failed Bounded read-only Stocks retention process inspection (PID 1438500/UID 1000)
+stocks-retention-proc@120-36888-1435224_5648576-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1435224/UID 1000)
+stocks-retention-proc@121-156-1435224_5648576-1000.service   loaded failed failed Bounded read-only Stocks retention process inspection (PID 1435224/UID 1000)
+stocks-retention-proc@122-28678-1435224_5648576-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1435224/UID 1000)
+stocks-retention-proc@129-45067-1435224_5648576-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1435224/UID 1000)
+stocks-retention-proc@136-159-1435224_5648576-1000.service   loaded failed failed Bounded read-only Stocks retention process inspection (PID 1435224/UID 1000)
+stocks-retention-proc@137-36889-1435224_5648576-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1435224/UID 1000)
+stocks-retention-proc@138-160-1435224_5648576-1000.service   loaded failed failed Bounded read-only Stocks retention process inspection (PID 1435224/UID 1000)
+stocks-retention-proc@139-161-1435224_5648576-1000.service   loaded failed failed Bounded read-only Stocks retention process inspection (PID 1435224/UID 1000)
+stocks-retention-proc@140-28679-1445024_5641780-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1445024/UID 1000)
+stocks-retention-proc@159-20497-1435224_5648576-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1435224/UID 1000)
+stocks-retention-proc@172-40966-1454965_5642565-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1454965/UID 1000)
+stocks-retention-proc@173-28681-1454965_5642565-1000.service loaded failed failed Bounded read-only Stocks retention process inspection (PID 1454965/UID 1000)
+stocks-retention-proc@54-32779-3593189_3605143-1000.service  loaded failed failed Bounded read-only Stocks retention process inspection (PID 3593189/UID 1000)
+stocks-retention-proc@55-40962-3600059_3587253-1000.service  loaded failed failed Bounded read-only Stocks retention process inspection (PID 3600059/UID 1000)
+stocks-retention-proc@56-12300-3610783_3614763-1000.service  loaded failed failed Bounded read-only Stocks retention process inspection (PID 3610783/UID 1000)
+xfce4-notifyd.service loaded failed failed XFCE notifications service

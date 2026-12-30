@@ -1,0 +1,139 @@
+/// Unit tests for config parsing, env overrides, defaults, history keys, and starter config creation.
+namespace homelab_core.config_tests
+
+test "defaults: unconfigured local-only baseline" {
+    let cfg = homelab_core.Config.defaults()
+    assert cfg.interval_s == 10
+    assert cfg.local_name == "This PC"
+    assert cfg.local_system_units == "systemd-journald"
+    assert cfg.local_user_units == ""
+    assert !cfg.local_t3 && !cfg.local_grove
+    assert cfg.primary.ssh_host == "" && cfg.primary.name == ""
+    assert cfg.secondary.ssh_host == "" && cfg.secondary.name == ""
+    assert !cfg.automations
+    assert !cfg.configured
+    assert homelab_core.config_path("/home/user/.config") == "/home/user/.config/homelab-dash/config.toml"
+}
+
+test "Config.history_keys returns stable machine identifiers" {
+    let local_only = homelab_core.Config.defaults()
+    let lk = local_only.history_keys()
+    assert lk.len() == 3 && lk[0] == "local" && lk[1] == "" && lk[2] == ""
+
+    let demo = homelab_core.Config.demo()
+    let dk = demo.history_keys()
+    assert dk.len() == 3 && dk[0] == "local" && dk[1] == "ssh:server-1" && dk[2] == "ssh:server-2"
+}
+
+test "parse_config: all sections, comments, quoted hash, clamping and name fallback" {
+    let text = std.text.join([
+        "# top comment"
+        "[general] # refresh settings"
+        "interval_s = 2 # too fast"
+        "local_name = \"Dev #1\" # keep hash inside quotes"
+        ""
+        "[local]"
+        "system_units = \"systemd-journald ssh\""
+        "user_units = \"app.timer\""
+        "t3 = true"
+        "grove = true"
+        ""
+        "[primary]"
+        "ssh_host = \"server-1\""
+        "system_units = \"k3s ssh tailscaled\""
+        "user_units = \"worker\""
+        "k3s = true"
+        "hermes = true"
+        "t3 = true"
+        "grove = false"
+        ""
+        "[secondary]"
+        "name = \"Backup Node\""
+        "ssh_host = \"server-2\" # fallback should not overwrite name"
+        "system_units = \"ssh\""
+        "t3 = true"
+        ""
+        "[automations]"
+        "enabled = true"
+        ""
+    ], "\n")
+    let cfg = homelab_core.parse_config(text)
+    assert cfg.configured
+    assert cfg.interval_s == 5
+    assert cfg.local_name == "Dev #1"
+    assert cfg.local_system_units == "systemd-journald ssh"
+    assert cfg.local_user_units == "app.timer"
+    assert cfg.local_t3 && cfg.local_grove
+    assert cfg.primary.ssh_host == "server-1" && cfg.primary.name == "server-1"
+    assert cfg.primary.system_units == "k3s ssh tailscaled" && cfg.primary.user_units == "worker"
+    assert cfg.primary.k3s && cfg.primary.hermes && cfg.primary.t3 && !cfg.primary.grove
+    assert cfg.secondary.ssh_host == "server-2" && cfg.secondary.name == "Backup Node"
+    assert cfg.secondary.system_units == "ssh" && cfg.secondary.t3 && !cfg.secondary.k3s
+    assert cfg.automations
+
+    let slow = homelab_core.parse_config("[general]\ninterval_s = 999\n[local]\nname = \"\"\n")
+    assert slow.interval_s == 300
+    assert slow.local_name == "This PC"
+}
+
+test "apply_env_overrides: sets hosts, defaults names, and marks configured" {
+    let cfg = homelab_core.Config.defaults()
+    homelab_core.apply_env_overrides(mut cfg, .Some("  node-a  "), .Some("node-b"))
+    assert cfg.configured
+    assert cfg.primary.ssh_host == "node-a" && cfg.primary.name == "node-a"
+    assert cfg.secondary.ssh_host == "node-b" && cfg.secondary.name == "node-b"
+
+    // Empty overrides are ignored and explicit names are preserved.
+    let named = homelab_core.Config.defaults()
+    named.primary.name = "Main"
+    homelab_core.apply_env_overrides(mut named, .Some("node-x"), .Some("   "))
+    assert named.primary.ssh_host == "node-x" && named.primary.name == "Main"
+    assert named.secondary.ssh_host == "" && named.secondary.name == ""
+    assert named.configured
+}
+
+test "starter_config_toml round-trips through parse_config" {
+    let parsed = homelab_core.parse_config(homelab_core.starter_config_toml())
+    let expected = homelab_core.Config.defaults()
+    expected.configured = true
+    assert parsed == expected
+}
+
+test "parse_config: single-quoted literals and double-quoted escapes" {
+    let text = std.text.join([
+        "[general]"
+        "local_name = 'node #1 \\ raw' # trailing comment"
+        "[primary]"
+        "ssh_host = 'server-1' # literal single quotes"
+        "name = \"box \\\"A\\\" \\\\ B\\t1\" # escaped double quotes"
+        "[secondary]"
+        "ssh_host = \"end\\\\\" # escaped backslash before closing quote"
+        ""
+    ], "\n")
+    let cfg = homelab_core.parse_config(text)
+    assert cfg.local_name == "node #1 \\ raw"
+    assert cfg.primary.ssh_host == "server-1"
+    assert cfg.primary.name == "box \"A\" \\ B\t1"
+    assert cfg.secondary.ssh_host == "end\\"
+}
+
+test "init_config: creates file, refuses overwrite without force, overwrites with force" {
+    let dir = "/tmp/homelab-core-config-test"
+    let path = "$dir/config.toml"
+    provide { std.sys.SystemFs } {
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+        let first = homelab_core.init_config(path, false)
+        assert first is .Ok(_)
+        assert (std.sys.Fs.exists(path) ?? false)
+        let denied = homelab_core.init_config(path, false)
+        assert denied is .Err(_)
+        let forced = homelab_core.init_config(path, true)
+        assert forced is .Ok(_)
+        let loaded = homelab_core.load_config(path, .None, .None)
+        let expected = homelab_core.Config.defaults()
+        expected.configured = true
+        assert loaded == expected
+        let _: Option<()> = try std.sys.Fs.remove(path)
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+    }
+}

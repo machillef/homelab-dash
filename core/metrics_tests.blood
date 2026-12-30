@@ -1,0 +1,65 @@
+/// Unit tests for lightweight CPU/memory metrics parsing and usage calculation.
+namespace homelab_core.metrics_tests
+
+fn bad_why<T>(move r: Result<T, homelab_core.BadMetrics>) -> str {
+    match move r {
+        .Ok(_) => ""
+        .Err(b) => b.why.clone()
+    }
+}
+
+test "parse_light_metrics: single cpu line records baseline ticks without usage" {
+    let text = std.text.join([
+        "MemTotal:       16000000 kB"
+        "MemAvailable:    6000000 kB"
+        "cpu  100 10 40 800 50 0 0 0 0 0"
+        ""
+    ], "\n")
+    let m = homelab_core.parse_light_metrics(text)?
+    assert m.mem_total == 16000000u64 * 1024
+    assert m.mem_free == 6000000u64 * 1024
+    assert m.cpu == homelab_core.CpuTicks { busy: 150, total: 1000 }
+    assert m.usage is .None
+    assert m.ram_pct() == 63
+}
+
+test "parse_light_metrics: two cpu lines compute delta excluding idle and iowait" {
+    let text = std.text.join([
+        "MemTotal:       1000 kB"
+        "MemAvailable:    250 kB"
+        "cpu  100 0 50 750 100 0 0 0 0 0"
+        "cpu  130 0 70 780 120 0 0 0 0 0"
+        ""
+    ], "\n")
+    let m = homelab_core.parse_light_metrics(text)?
+    // delta busy = (130+70) - (100+50) = 50; delta idle+iowait = (780+120) - (750+100) = 50; total delta = 100
+    assert m.cpu == homelab_core.CpuTicks { busy: 200, total: 1100 }
+    assert m.usage == .Some(50)
+    assert m.ram_pct() == 75
+}
+
+test "CpuTicks.usage handles missing baseline, flat total, and counter reset" {
+    let zero = homelab_core.CpuTicks {}
+    let a = homelab_core.CpuTicks { busy: 100, total: 200 }
+    let b = homelab_core.CpuTicks { busy: 90, total: 300 }
+    let c = homelab_core.CpuTicks { busy: 150, total: 300 }
+    assert a.usage(zero) is .None
+    assert a.usage(a) is .None
+    assert b.usage(a) is .None
+    assert c.usage(a) == .Some(50)
+}
+
+test "percent_used handles zero total and rounds up" {
+    assert homelab_core.percent_used(10, 0) == 0
+    assert homelab_core.percent_used(0, 100) == 0
+    assert homelab_core.percent_used(50, 100) == 50
+    assert homelab_core.percent_used(1, 200) == 1
+}
+
+test "parse_light_metrics: rejects invalid or incomplete input" {
+    assert bad_why(try homelab_core.parse_light_metrics("")).contains("Invalid lightweight")
+    assert bad_why(try homelab_core.parse_light_metrics("MemTotal: 100 kB\nMemAvailable: 200 kB\ncpu 1 0 1 1 0 0 0 0\n")).contains("Invalid lightweight")
+    assert bad_why(try homelab_core.parse_light_metrics("MemTotal: 100 kB\nMemAvailable: 50 kB\n")).contains("Invalid lightweight")
+    assert bad_why(try homelab_core.parse_light_metrics("MemTotal: 100 kB\nMemAvailable: 50 kB\ncpu 1 2 3\n")).contains("Incomplete")
+    assert bad_why(try homelab_core.parse_light_metrics("MemTotal: nope kB\nMemAvailable: 50 kB\ncpu 1 0 1 1 0 0 0 0\n")).contains("not a number")
+}

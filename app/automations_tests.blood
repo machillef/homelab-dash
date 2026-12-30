@@ -1,0 +1,136 @@
+/// Unit tests for the pure-Blood read-only automations script, parser, overlap detector, and sorter.
+namespace homelab.automations_tests
+
+fn bad_why<T>(move r: Result<T, homelab.Bad>) -> str {
+    match move r {
+        .Ok(_) => ""
+        .Err(b) => b.why.clone()
+    }
+}
+
+test "parse_host_automations parses systemd timers, crontab safely, and k3s cronjobs" {
+    let timers = std.text.join([
+        "NEXT LEFT LAST PASSED UNIT ACTIVATES"
+        "Wed 2026-12-30 15:00:00 UTC 34min left Wed 2026-12-30 14:00:00 UTC 25min ago foo.timer foo.service"
+        "Wed 2026-12-30 16:12:00 UTC 1h 12min left Wed 2026-12-30 13:00:00 UTC 1h ago compound.timer compound.service"
+        "n/a n/a Wed 2026-12-30 12:00:00 UTC 2h ago bar.timer bar.service"
+        "---USER---"
+        "Thu 2026-12-31 00:00:00 UTC 9h left n/a n/a baz.timer baz.service"
+        "Thu 2026-12-31 02:00:00 UTC 11h left n/a n/a solo.timer"
+        "5 timers listed."
+    ], "\n")
+    let cron = std.text.join([
+        "# nightly maintenance"
+        "MAILTO=ops@example.com"
+        "PATH=/usr/local/bin:/usr/bin"
+        "0 2 * * * /usr/local/bin/backup.sh --token=supersecret https://example.com/hook"
+        "@daily /opt/jobs/prune --dry-run=false"
+        "15 * * * * API_KEY=secret123 /usr/bin/sync-state --verbose"
+        "*/5 * * * * curl -H Bearer https://internal.example/ping"
+        "@reboot"
+        "incomplete line"
+    ], "\n")
+    let k3s = std.text.join([
+        "default nightly-backup 0 2 * * * <none> False 0 22h 10d"
+        "ops cleanup */15 * * * * UTC True 0 <none> 3d"
+        "legacy older-job 0 * * * * False 1 12m 5d"
+        "too few cols"
+    ], "\n")
+    let raw = "$timers\n@@--@@\n$cron\n@@--@@\n$k3s\n"
+    let jobs = homelab.parse_host_automations("server-1", raw)?
+    assert jobs.len() == 12
+
+    // Systemd timers
+    assert jobs[0].host == "server-1" && jobs[0].name == "foo.timer" && jobs[0].source == "Timer"
+    assert jobs[0].cadence == "systemd" && jobs[0].due == "in 34min" && jobs[0].last == "25min ago" && jobs[0].status == "OK" && !jobs[0].problem
+    assert jobs[1].name == "compound.timer" && jobs[1].due == "in 1h 12min" && jobs[1].last == "1h ago" && jobs[1].status == "OK"
+    assert jobs[2].name == "bar.timer" && jobs[2].due == "-" && jobs[2].last == "2h ago" && jobs[2].status == "Idle"
+    assert jobs[3].name == "baz.timer" && jobs[3].due == "in 9h" && jobs[3].last == "-" && jobs[3].status == "OK"
+    assert jobs[4].name == "solo.timer" && jobs[4].due == "in 11h" && jobs[4].last == "-" && jobs[4].status == "OK"
+
+    // Crontab (basename only, zero args/secrets/env vars)
+    assert jobs[5].name == "backup.sh" && jobs[5].source == "Cron" && jobs[5].cadence == "0 2 * * *" && jobs[5].status == "OK" && jobs[5].last == "-" && jobs[5].due == "-"
+    assert jobs[6].name == "prune" && jobs[6].source == "Cron" && jobs[6].cadence == "@daily" && jobs[6].status == "OK"
+    assert jobs[7].name == "sync-state" && jobs[7].source == "Cron" && jobs[7].cadence == "15 * * * *"
+    assert jobs[8].name == "curl" && jobs[8].source == "Cron" && jobs[8].cadence == "*/5 * * * *"
+    for j in jobs {
+        assert !j.name.contains("supersecret") && !j.name.contains("secret123") && !j.name.contains("http") && (!j.name.contains("/") || j.source == "k3s")
+    }
+
+    // k3s CronJobs
+    assert jobs[9].name == "default/nightly-backup" && jobs[9].source == "k3s" && jobs[9].cadence == "0 2 * * *" && jobs[9].status == "OK" && jobs[9].last == "22h" && jobs[9].due == "-"
+    assert jobs[10].name == "ops/cleanup" && jobs[10].source == "k3s" && jobs[10].cadence == "*/15 * * * *" && jobs[10].status == "Suspended" && jobs[10].last == "-"
+    assert jobs[11].name == "legacy/older-job" && jobs[11].source == "k3s" && jobs[11].cadence == "0 * * * *" && jobs[11].status == "OK" && jobs[11].last == "12m"
+}
+
+test "finalize_automations marks same-host overlaps and sorts deterministically" {
+    let jobs: Vec<homelab.Job> = [
+        homelab.Job { host: "host-b", name: "backup", source: "Timer", cadence: "systemd", last: "-", due: "in 1h", status: "OK", problem: false, overlap: "" }
+        homelab.Job { host: "host-a", name: "backup", source: "Timer", cadence: "systemd", last: "-", due: "in 2h", status: "OK", problem: false, overlap: "" }
+        homelab.Job { host: "host-a", name: "backup", source: "Cron", cadence: "@daily", last: "-", due: "-", status: "OK", problem: false, overlap: "" }
+        homelab.Job { host: "host-b", name: "alpha", source: "Timer", cadence: "systemd", last: "-", due: "-", status: "Failed", problem: true, overlap: "" }
+        homelab.Job { host: "host-a", name: "zeta", source: "k3s", cadence: "0 * * * *", last: "5m", due: "-", status: "Failed", problem: true, overlap: "" }
+    ]
+    let out = homelab.finalize_automations(move jobs)
+    assert out.len() == 5
+
+    // Problems first, then host, source, name
+    assert out[0].host == "host-a" && out[0].name == "zeta" && out[0].problem && out[0].overlap == ""
+    assert out[1].host == "host-b" && out[1].name == "alpha" && out[1].problem && out[1].overlap == ""
+    assert out[2].host == "host-a" && out[2].source == "Cron" && out[2].name == "backup" && out[2].overlap == "Duplicate on host-a"
+    assert out[3].host == "host-a" && out[3].source == "Timer" && out[3].name == "backup" && out[3].overlap == "Duplicate on host-a"
+    assert out[4].host == "host-b" && out[4].source == "Timer" && out[4].name == "backup" && out[4].overlap == ""
+}
+
+test "parse_host_automations handles empty 3-part output" {
+    let jobs = homelab.parse_host_automations("local", "@@--@@\n@@--@@\n")?
+    assert jobs.len() == 0
+}
+
+test "parse_host_automations fails on malformed output without 3 parts" {
+    assert bad_why(try homelab.parse_host_automations("local", "")) == "Expected 3 parts in automations output"
+    assert bad_why(try homelab.parse_host_automations("local", "only\n@@--@@\ntwo")) == "Expected 3 parts in automations output"
+    assert bad_why(try homelab.parse_host_automations("local", "a\n@@--@@\nb\n@@--@@\nc\n@@--@@\nd")) == "Expected 3 parts in automations output"
+}
+
+test "parse_host_automations marks timers whose activated service failed" {
+    let timers = std.text.join([
+        "Wed 2026-12-30 15:00:00 UTC 34min left Wed 2026-12-30 14:00:00 UTC 25min ago healthy.timer healthy.service"
+        "Wed 2026-12-30 16:00:00 UTC 1h left Wed 2026-12-30 13:00:00 UTC 1h ago backup.timer backup-run.service"
+        "---USER---"
+        "Thu 2026-12-31 02:00:00 UTC 11h left n/a n/a solo.timer"
+        "---FAILED---"
+        "backup-run.service loaded failed failed Nightly backup"
+        "solo.service loaded failed failed Solo user job"
+    ], "\n")
+    let raw = "$timers\n@@--@@\n\n@@--@@\n"
+    let jobs = homelab.parse_host_automations("server-1", raw)?
+    assert jobs.len() == 3
+    assert jobs[0].name == "healthy.timer" && jobs[0].status == "OK" && !jobs[0].problem
+    assert jobs[1].name == "backup.timer" && jobs[1].status == "Failed" && jobs[1].problem
+    assert jobs[2].name == "solo.timer" && jobs[2].status == "Failed" && jobs[2].problem
+}
+
+test "parse_host_automations surfaces unreadable k3s cronjobs error" {
+    let raw = "@@--@@\n@@--@@\n__K3S_ERR__\n"
+    let jobs = homelab.parse_host_automations("server-1", raw)?
+    assert jobs.len() == 1
+    assert jobs[0].host == "server-1" && jobs[0].name == "k3s cronjobs" && jobs[0].source == "k3s"
+    assert jobs[0].cadence == "" && jobs[0].last == "-" && jobs[0].due == "-"
+    assert jobs[0].status == "Unreadable" && jobs[0].problem && jobs[0].overlap == ""
+}
+
+test "automations_script is read-only, sanitizes cron remotely, and toggles k3s" {
+    let with_k3s = homelab.automations_script(true)
+    let without_k3s = homelab.automations_script(false)
+    assert with_k3s.contains("kubectl") && with_k3s.contains("systemctl") && with_k3s.contains("crontab")
+    assert with_k3s.contains("awk") && with_k3s.contains("$$1") && with_k3s.contains("$$i") && !with_k3s.contains("$$$$")
+    assert with_k3s.contains("---FAILED---") && with_k3s.contains("list-units --failed")
+    assert with_k3s.contains("__K3S_ERR__")
+    assert with_k3s.split(homelab.CUT).len() == 3
+    assert !without_k3s.contains("kubectl") && !without_k3s.contains("__K3S_ERR__")
+    assert without_k3s.contains("systemctl") && without_k3s.contains("crontab")
+    assert without_k3s.contains("awk") && without_k3s.contains("---FAILED---")
+    assert without_k3s.split(homelab.CUT).len() == 3
+    assert !with_k3s.contains("python") && !without_k3s.contains("python")
+}

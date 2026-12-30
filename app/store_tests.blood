@@ -1,0 +1,184 @@
+/// Unit tests for persistent sample history encoding, pruning, merging, and atomic file I/O.
+namespace homelab.store_tests
+
+test "history round-trip matches samples by stable machine key across reordered lists" {
+    let now: i64 = 1_800_000_000
+    let keys: Vec<str> = ["local", "ssh:server-1", "ssh:server-2"]
+    let histories: Vec<homelab.History> = [
+        homelab.History { samples: [homelab.Sample { at: now - 30, cpu: 15, ram: 42 }, homelab.Sample { at: now - 10, cpu: 22, ram: 44 }] }
+        homelab.History { samples: [homelab.Sample { at: now - 20, cpu: 68, ram: 75 }] }
+        homelab.History { samples: [] }
+    ]
+    let encoded = homelab.encode_history(keys, histories, now)
+    let want: Vec<str> = ["ssh:server-2", "local", "ssh:unknown", "ssh:server-1"]
+    let decoded = homelab.decode_history(encoded, want, now)
+    assert decoded.len() == 4
+    assert decoded[0].samples.len() == 0
+    assert decoded[1].samples.len() == 2
+    assert decoded[1].samples[0] == homelab.Sample { at: now - 30, cpu: 15, ram: 42 }
+    assert decoded[1].samples[1] == homelab.Sample { at: now - 10, cpu: 22, ram: 44 }
+    assert decoded[2].samples.len() == 0
+    assert decoded[3].samples.len() == 1
+    assert decoded[3].samples[0] == homelab.Sample { at: now - 20, cpu: 68, ram: 75 }
+}
+
+test "history pruning drops stale, future, invalid, and duplicate samples and caps size" {
+    let now: i64 = 1_800_000_000
+    let raw = homelab.HistoryFile {
+        version: homelab.HISTORY_VERSION
+        saved_at: now
+        machines: [
+            homelab.MachineHistory {
+                name: "ssh:server-1"
+                samples: [
+                    homelab.StoredSample { at: now - homelab.WINDOW_S - 61, cpu: 10, ram: 10 }
+                    homelab.StoredSample { at: now + 61, cpu: 10, ram: 10 }
+                    homelab.StoredSample { at: now - 20, cpu: 101, ram: 10 }
+                    homelab.StoredSample { at: now - 15, cpu: 10, ram: 101 }
+                    homelab.StoredSample { at: now - 10, cpu: 50, ram: 60 }
+                    homelab.StoredSample { at: now - 30, cpu: 20, ram: 30 }
+                    homelab.StoredSample { at: now - 30, cpu: 99, ram: 99 }
+                ]
+            }
+        ]
+    }
+    let decoded = homelab.decode_history(std.json.encode(raw), ["ssh:server-1"], now)
+    assert decoded.len() == 1
+    assert decoded[0].samples.len() == 2
+    assert decoded[0].samples[0] == homelab.Sample { at: now - 30, cpu: 20, ram: 30 }
+    assert decoded[0].samples[1] == homelab.Sample { at: now - 10, cpu: 50, ram: 60 }
+
+    let many: Vec<homelab.Sample> = []
+    let total = homelab.MAX_STORED_SAMPLES + 50
+    for i in 0..total {
+        many.push(homelab.Sample { at: now - (total - i).to_i64(), cpu: i % 101, ram: 50 })
+    }
+    let encoded_many = homelab.encode_history(["ssh:server-1"], [homelab.History { samples: move many }], now)
+    let capped = homelab.decode_history(encoded_many, ["ssh:server-1"], now)
+    assert homelab.MAX_STORED_SAMPLES == 750
+    assert capped[0].samples.len() == homelab.MAX_STORED_SAMPLES
+    assert capped[0].samples[0].at == now - homelab.MAX_STORED_SAMPLES.to_i64()
+    assert capped[0].samples[homelab.MAX_STORED_SAMPLES - 1].at == now - 1
+}
+
+test "decode_history returns empty histories on corrupt JSON or wrong version" {
+    let now: i64 = 1_800_000_000
+    let keys: Vec<str> = ["local", "ssh:server-1"]
+    let corrupt = homelab.decode_history("{not valid json", keys, now)
+    assert corrupt.len() == 2 && corrupt[0].samples.len() == 0 && corrupt[1].samples.len() == 0
+
+    let wrong = "{\"version\":99,\"saved_at\":1800000000,\"machines\":[{\"name\":\"ssh:server-1\",\"samples\":[{\"at\":1799999990,\"cpu\":25,\"ram\":55}]}]}"
+    let rejected = homelab.decode_history(wrong, keys, now)
+    assert rejected.len() == 2 && rejected[0].samples.len() == 0 && rejected[1].samples.len() == 0
+}
+
+test "merge_history produces sorted strictly monotonic deduplicated samples" {
+    let now: i64 = 1_800_000_000
+    let dst: Vec<homelab.History> = [
+        homelab.History { samples: [
+            homelab.Sample { at: now - homelab.WINDOW_S - 20, cpu: 1, ram: 1 }
+            homelab.Sample { at: now - 40, cpu: 10, ram: 20 }
+            homelab.Sample { at: now - 20, cpu: 30, ram: 40 }
+        ] }
+    ]
+    let src: Vec<homelab.History> = [
+        homelab.History { samples: [
+            homelab.Sample { at: now - 50, cpu: 5, ram: 15 }
+            homelab.Sample { at: now - 20, cpu: 99, ram: 99 }
+            homelab.Sample { at: now - 10, cpu: 50, ram: 60 }
+            homelab.Sample { at: now + 61, cpu: 70, ram: 80 }
+        ] }
+    ]
+    homelab.merge_history(mut dst, src, now, 10)
+    assert dst[0].samples.len() == 4
+    assert dst[0].samples[0] == homelab.Sample { at: now - 50, cpu: 5, ram: 15 }
+    assert dst[0].samples[1] == homelab.Sample { at: now - 40, cpu: 10, ram: 20 }
+    assert dst[0].samples[2] == homelab.Sample { at: now - 20, cpu: 30, ram: 40 }
+    assert dst[0].samples[3] == homelab.Sample { at: now - 10, cpu: 50, ram: 60 }
+}
+
+test "save_history and load_history persist atomically without leaving tmp files" {
+    let dir = "/tmp/homelab-store-test"
+    let path = "$dir/history.bin"
+    let now: i64 = 1_800_000_000
+    let keys: Vec<str> = ["local", "ssh:server-1"]
+    let histories: Vec<homelab.History> = [
+        homelab.History { samples: [homelab.Sample { at: now - 20, cpu: 18, ram: 40 }] }
+        homelab.History { samples: [homelab.Sample { at: now - 10, cpu: 72, ram: 63 }] }
+    ]
+    let saved = false
+    let listed = false
+    let tmp_found = false
+    let loaded: Vec<homelab.History> = []
+    provide { std.sys.SystemFs } {
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+        saved = homelab.save_history(path, keys, histories, now)
+        let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        if entries is .Some(list) {
+            listed = true
+            for e in list {
+                if e.name.ends_with(".tmp") { tmp_found = true }
+            }
+        }
+        loaded = homelab.load_history(path, keys, now)
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+    }
+    assert saved
+    assert listed
+    assert !tmp_found
+    assert loaded.len() == 2
+    assert loaded[0].samples.len() == 1 && loaded[0].samples[0] == homelab.Sample { at: now - 20, cpu: 18, ram: 40 }
+    assert loaded[1].samples.len() == 1 && loaded[1].samples[0] == homelab.Sample { at: now - 10, cpu: 72, ram: 63 }
+}
+
+test "merge_and_save_history merges disk samples atomically without leaving tmp files" {
+    let dir = "/tmp/homelab-store-test"
+    let path = "$dir/history.bin"
+    let now: i64 = 1_800_000_000
+    let keys: Vec<str> = ["local", "ssh:server-1"]
+    let initial: Vec<homelab.History> = [
+        homelab.History { samples: [
+            homelab.Sample { at: now - 40, cpu: 12, ram: 30 }
+            homelab.Sample { at: now - 20, cpu: 20, ram: 35 }
+        ] }
+        homelab.History { samples: [homelab.Sample { at: now - 30, cpu: 55, ram: 60 }] }
+    ]
+    let incoming: Vec<homelab.History> = [
+        homelab.History { samples: [
+            homelab.Sample { at: now - 20, cpu: 99, ram: 99 }
+            homelab.Sample { at: now - 10, cpu: 28, ram: 38 }
+        ] }
+        homelab.History { samples: [homelab.Sample { at: now - 5, cpu: 64, ram: 66 }] }
+    ]
+    let seeded = false
+    let merged_ok = false
+    let listed = false
+    let tmp_found = false
+    let loaded: Vec<homelab.History> = []
+    provide { std.sys.SystemFs } {
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+        seeded = homelab.save_history(path, keys, initial, now)
+        merged_ok = homelab.merge_and_save_history(path, keys, mut incoming, now, 10)
+        let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        if entries is .Some(list) {
+            listed = true
+            for e in list {
+                if e.name.ends_with(".tmp") { tmp_found = true }
+            }
+        }
+        loaded = homelab.load_history(path, keys, now)
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+    }
+    assert seeded
+    assert merged_ok
+    assert listed
+    assert !tmp_found
+    assert loaded.len() == 2
+    assert loaded[0].samples.len() == 3
+    assert loaded[0].samples[0] == homelab.Sample { at: now - 40, cpu: 12, ram: 30 }
+    assert loaded[0].samples[1] == homelab.Sample { at: now - 20, cpu: 99, ram: 99 }
+    assert loaded[0].samples[2] == homelab.Sample { at: now - 10, cpu: 28, ram: 38 }
+    assert loaded[1].samples.len() == 2
+    assert loaded[1].samples[0] == homelab.Sample { at: now - 30, cpu: 55, ram: 60 }
+    assert loaded[1].samples[1] == homelab.Sample { at: now - 5, cpu: 64, ram: 66 }
+}

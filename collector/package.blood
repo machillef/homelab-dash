@@ -1,0 +1,8 @@
+/// Standalone pure-std background collector daemon for homelab-dash (zero UI/GPU dependencies).
+Package {
+    name: "homelab_collector"
+    entry: "homelab_collector.main"
+    deps: [
+        Dep { name: "homelab_core", source: .Path { path: "../core" } }
+    ]
+}

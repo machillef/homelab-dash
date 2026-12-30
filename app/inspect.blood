@@ -1,0 +1,72 @@
+/// The lint configuration shared by the tests, the renderer and `--inspect`.
+namespace homelab
+
+/// A fixed moment for demo frames that must match on every run.
+pub const DEMO_NOW: i64 = 1797977100
+
+pub fn lint_cfg(theme: ui.tokens.Theme) -> ui.LayoutLintConfig {
+    let c = ui.LayoutLintConfig.strict()
+    c.theme = theme
+    c.min_hit_pt = 24.0
+    c.flags = c.flags | ui.LINT_CONCENTRIC_RADIUS | ui.LINT_FOCUS_IN_HIDDEN_FADE
+    c
+}
+
+/// Every layout finding of a drawn frame, with two exceptions that belong to the page itself:
+/// `draw` reads the width once, because below WIDE_FROM the columns become rows (`viewport_read`), and
+/// the page scrolls, so the window's own top and bottom edge cut it (`clip_violation`, never sideways).
+pub fn lint_frame(s: ui.Scene<Msg>, theme: ui.tokens.Theme) -> Vec<ui.LayoutFinding> {
+    let w = s.vp().w
+    ui.lint_layout(s, lint_cfg(theme)).filter { f =>
+        let scrolled = f.rule.slug() == "clip_violation" && f.rect.x >= 0.0 && f.rect.right() <= w
+        !(f.rule is .ViewportRead) && !scrolled
+    }
+}
+
+/// One line per finding, so a failed check names the problem.
+pub fn describe(where_: str, fs: Vec<ui.LayoutFinding>) -> str {
+    let out = ""
+    for f in fs { out = "${out}\n  $where_ ${f.rule.slug()}: ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h} measured=${f.measured} limit=${f.limit}" }
+    out
+}
+
+/// Settles one frame without a GPU or a window.
+pub fn settled_frame(l: Lab, w: f32, h: f32) -> (ui.Scene<Msg>, ui.Window) {
+    let sh = ui.Window.headless(l.palette.theme())
+    let s = ui.Scene.new<Msg>(w, h)
+    s.prefer(.Instant)
+    let _ = s.step_with(l, mut sh, ui.OutlineText {}, draw)
+    (move s, move sh)
+}
+
+/// Rects of the parts that must hold still, then the findings.
+pub fn inspect_report(move l: Lab, p: Palette, w: f32, h: f32, tab: Tab) -> (bool, str) {
+    l.palette = p
+    l.tab = tab
+    let (s, _sh) = settled_frame(l, w, h)
+    let out = "homelab-dash --inspect ${w}x$h"
+    for (name, id) in landmarks() {
+        if s.rect_of(id) is .Some(r) { out = "$out\n  $name ${r.x},${r.y} ${r.w}x${r.h}" }
+    }
+    let found = lint_frame(s, p.theme())
+    ui.lint_contrast(s, ui.ContrastConfig { theme: p.theme() }, mut found)
+    // The canvas drawings and meters are not text, so the lint above cannot judge them.
+    let faint = ""
+    for (name, rgb) in [("healthy disk", p.store), ("disk warning", p.warn), ("disk error", p.bad)] {
+        if contrast(rgb, p.track) < 3.0 || contrast(rgb, p.panel) < 3.0 { faint = "$faint\n  faint meter: $name" }
+    }
+    if faint != "" { return (false, "$out$faint") }
+    (found.len() == 0, "$out\n${found.len()} findings${describe("", found)}")
+}
+
+pub fn board_id() -> ui.Id { ui.key("root").child("page").child("board") }
+
+/// Named parts of the page, for snapshots and `--inspect`.
+pub fn landmarks() -> Vec<(str, ui.Id)> {
+    let (head, board) = (ui.key("root").child("head"), board_id())
+    let out: Vec<(str, ui.Id)> = [("top", head.child("top")), ("board", board), ("columns", board.child("columns"))]
+    for i in 0..3 { out.push(("lane $i", board.child("lane").index(i))) }
+    out.push(("tabs", head.child("tabs")))
+    for t in ["Issues", "Worktrees", "Services", "Activity", "Automations", "Jobs"] { out.push(("tab $t", head.child("tabs").child(t).child("open"))) }
+    out
+}

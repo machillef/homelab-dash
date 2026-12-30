@@ -1,0 +1,117 @@
+/// Which palette the window uses: Omarchy's active theme, the user's own file, or the built-in one.
+namespace homelab
+
+@derive(Copy, Eq, Show)
+pub enum Follow { Auto, On, Off }
+
+pub struct ThemeFile { pub follow: Option<bool> = .None, pub seed: Seed = Seed {} }
+
+fn parse_hex(raw: str) -> Option<u32> {
+    let s = raw.replace("\"", "").replace("'", "").replace("#", "").trim()
+    if s.len() != 6 { return .None }
+    let out: u32 = 0
+    for i in 0..6 {
+        let b = s.byte(i)
+        let n = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return .None }
+        out = (out << 4) | n.to_u32()
+    }
+    .Some(out)
+}
+
+/// The value of a `key = value # note` line. A `#` inside quotes belongs to the value.
+fn toml_value(raw: str) -> str {
+    let v = raw.trim()
+    if v.starts_with("\"") {
+        let rest = v[1..v.len()]
+        let end = rest.find("\"") ?? rest.len()
+        return rest[0..end].clone()
+    }
+    v.split(" ")[0].clone()
+}
+
+/// Reads named keys (`red`) and ANSI ones (`color1`). A named key wins over an ANSI one.
+pub fn parse_theme(toml: str) -> ThemeFile {
+    let out = ThemeFile {}
+    let ansi = Seed {}
+    for raw in toml.lines() {
+        let line = raw.trim()
+        if line == "" || line.starts_with("#") || line.starts_with("[") { continue }
+        let eq = line.find("=") ?? continue
+        let key = line[0..eq].trim().clone()
+        let val = toml_value(line[eq + 1..line.len()])
+        if key == "follow_omarchy" { out.follow = .Some(val == "true"); continue }
+        if key == "mode" { out.seed.light = .Some(val == "light"); continue }
+        let rgb = parse_hex(val) ?? continue
+        match key {
+            "background" => out.seed.bg = .Some(rgb)
+            "dark_background" => out.seed.page = .Some(rgb)
+            "foreground" => out.seed.text = .Some(rgb)
+            "accent" => out.seed.accent = .Some(rgb)
+            "green" => out.seed.green = .Some(rgb)
+            "yellow" => out.seed.yellow = .Some(rgb)
+            "red" => out.seed.red = .Some(rgb)
+            "blue" => out.seed.blue = .Some(rgb)
+            "magenta" => out.seed.magenta = .Some(rgb)
+            "color1" => ansi.red = .Some(rgb)
+            "color2" => ansi.green = .Some(rgb)
+            "color3" => ansi.yellow = .Some(rgb)
+            "color4" => ansi.blue = .Some(rgb)
+            "color5" => ansi.magenta = .Some(rgb)
+            _ => ()
+        }
+    }
+    out.seed = out.seed.over(ansi)
+    out
+}
+
+/// Command line first, then the user's file, then Omarchy. An unusable theme gives the built-in palette.
+pub fn choose_palette(follow: Follow, demo: bool, light: bool, own: Option<str>, omarchy: Option<str>) -> Palette {
+    let builtin = Palette.builtin(light)
+    if follow is .Off || (follow is .Auto && demo) { return builtin }
+    let file = if own is .Some(text) { parse_theme(text) } else { ThemeFile {} }
+    let sync = follow is .On || own is .None || file.follow == .Some(true)
+    let synced = if omarchy is .Some(text) && sync { parse_theme(text).seed } else { Seed {} }
+    let base = if derive(synced) is .Some(_) { synced } else if file.seed.light ?? light { Seed.day() } else { Seed.dark() }
+    derive(file.seed.over(base)) ?? builtin
+}
+
+/// Where the two theme files live.
+pub struct ThemePaths { pub own: str, pub state: str, pub config: str }
+
+pub fn ThemePaths.of(config_home: str, state_home: str) -> ThemePaths {
+    ThemePaths {
+        own: "$config_home/homelab-dash/theme.toml"
+        state: "$state_home/omarchy/current/theme/colors.toml"
+        config: "$config_home/omarchy/current/theme/colors.toml"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FileStamp { pub exists: bool = false, pub len: u64 = 0, pub modified_ns: i64 = 0 }
+
+@derive(Copy, Eq)
+pub struct ThemeStamp { pub own: FileStamp = FileStamp {}, pub state: FileStamp = FileStamp {}, pub config: FileStamp = FileStamp {} }
+
+fn stat_file(path: str) -> FileStamp needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match st {
+        .Some(s) => FileStamp { exists: true, len: s.len, modified_ns: s.modified.ns }
+        .None => FileStamp {}
+    }
+}
+
+/// Metadata-only check for theme files; avoids opening, reading, or parsing unchanged TOML.
+pub fn stat_theme(paths: ThemePaths) -> ThemeStamp needs { std.sys.Fs } {
+    let own = stat_file(paths.own)
+    let state = stat_file(paths.state)
+    let config = if !state.exists { stat_file(paths.config) } else { FileStamp {} }
+    ThemeStamp { own: own, state: state, config: config }
+}
+
+pub fn load_palette(paths: ThemePaths, follow: Follow, demo: bool, light: bool) -> Palette needs { std.sys.Fs } {
+    if follow is .Off || (follow is .Auto && demo) { return Palette.builtin(light) }
+    let own: Option<str> = try std.sys.Fs.read_text(paths.own)
+    let state: Option<str> = try std.sys.Fs.read_text(paths.state)
+    let config: Option<str> = if state is .None { try std.sys.Fs.read_text(paths.config) } else { .None }
+    choose_palette(follow, demo, light, own, if state is .Some(_) { state } else { config })
+}

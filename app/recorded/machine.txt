@@ -1,0 +1,14 @@
+16.05 12.11 8.36 15/2540 1567358
+12
+277066.12 3063314.89
+MemTotal:       23818360 kB
+MemAvailable:   10829544 kB
+SwapTotal:       9437176 kB
+SwapFree:        6510628 kB
+cpu  15 0 5 78 2 0 0 0 2 0
+cpu  35 0 8 143 12 0 2 0 5 0
+@@--@@
+Filesystem     Type     1-blocks         Used   Available Capacity Mounted on
+/dev/nvme0n1p4 xfs  252714729472 214231171072 38483558400      85% /
+/dev/nvme0n1p3 ext4   2040373248    266739712  1649483776      14% /boot
+/dev/nvme0n1p2 vfat   1071628288      9461760  1062166528       1% /boot/efi

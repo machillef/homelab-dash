@@ -1,0 +1,339 @@
+/// The drawing code in a headless window: what the panels say in each state, at each width.
+namespace homelab.view_tests
+
+fn said(l: homelab.Lab, w: f32) -> str {
+    let v = ui.View.empty<homelab.Msg>(w, 900.0)
+    homelab.draw(l, mut v)
+    v.finish_build()
+    std.bytes.to_str(v.decl.bytes.view_of()) ?? ""
+}
+
+fn output(ok: bool, text: str) -> std.sys.Output {
+    std.sys.Output { status: .Code { code: if ok { 0 } else { 255 } }, stdout: if ok { text.clone() } else { "" }, stderr: if ok { "" } else { text.clone() } }
+}
+
+fn full() -> homelab.Lab needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let l = homelab.Lab { host: "ubuntu-containers", second: "server-2", every: 10, now: 1797977100 }
+    let names = ["machine", "threads", "machine", "services", "hermes", "k3s", "threads", "machine", "services2", "threads", "services2"]
+    for i in 0..names.len() { l.take(homelab.read_answer(i, output(true, std.sys.Fs.read_text("app/recorded/${names[i]}.txt")?), l.host, l.second), 1797977097) }
+    for i in 11..14 { l.take(homelab.read_answer(i, output(true, "{\"unreadable\":0,\"checkouts\":[]}"), l.host, l.second), l.now - 3) }
+    l
+}
+
+test "live readings are shown as live at every width" {
+    provide { std.sys.SystemFs } {
+        let l = full()?
+        for w in [1320.0f32, 800.0, 420.0] {
+            l.tab = .Issues
+            let s = said(l, w)
+            assert s.contains(" issues") && !s.contains("No answer") && !s.contains("Asking")
+            assert s.contains("This PC") && s.contains("server-2") && s.contains("ubuntu-containers")
+            assert s.contains("25%") && s.contains("RAM") && s.contains("CPU")
+            l.tab = .Services
+            let services = said(l, w)
+            assert services.contains("Live, 22:04:57") && services.contains("All 25 pods healthy") && services.contains("30 failed")
+            l.tab = .Activity
+            assert said(l, w).contains("No running tasks")
+            l.tab = .Worktrees
+            assert said(l, w).contains("No linked worktrees")
+        }
+    }
+}
+
+test "before the first answer nothing is claimed" {
+    let s = said(homelab.Lab { host: "box", second: "mini", every: 10, now: 100 }, 1320.0)
+    assert s.contains("Asking the machines") && !s.contains("Live") && !s.contains("fine")
+}
+
+test "an unreachable server says so and dates what it still shows" {
+    provide { std.sys.SystemFs } {
+        let l = full()?
+        l.now += 20
+        for i in 2..7 { l.take(homelab.read_answer(i, output(false, "ssh: connect to host box port 22: No route to host"), l.host, l.second), l.now) }
+        let s = said(l, 1320.0)
+        assert s.contains("Cannot reach ubuntu-containers: ssh: connect to host box port 22: No route to host")
+        assert s.contains("No answer") && s.contains("Last good reading at 22:04:57, 23s ago:")
+        assert s.contains("Cannot be reached") && !s.contains("k3s: no answer")
+        let red: u64 = 0
+        for i in l.issues() { if i.level is .Bad { red += 1 } }
+        assert red == 1
+        assert l.scan_phase(1) is .Late && l.scan_phase(2) is .Live
+        // This PC still answers.
+        assert s.contains("Last reading 22:05:20") || s.contains("Last reading 22:04:57")
+        l.tab = .Services
+        assert said(l, 1320.0).contains("ubuntu-containers is not answering")
+    }
+}
+
+test "a dead second server silences only its own cards" {
+    provide { std.sys.SystemFs } {
+        let l = full()?
+        for i in 7..10 { l.take(homelab.read_answer(i, output(false, "ssh: connect to host mini port 22: No route to host"), l.host, l.second), l.now) }
+        let s = said(l, 1320.0)
+        assert s.contains("Cannot be reached") && !s.contains("T3: no answer")
+        l.tab = .Services
+        let panel = said(l, 1320.0)
+        assert panel.contains("server-2 is not answering") && panel.contains("All 25 pods healthy") && !panel.contains("ubuntu-containers is not answering")
+    }
+}
+
+test "two dead servers are told apart when one name begins with the other" {
+    let l = homelab.Lab { host: "box", second: "box2", every: 10, now: 100 }
+    for i in 2..7 { l.take(homelab.read_answer(i, output(false, ""), l.host, l.second), 100) }
+    for i in 7..10 { l.take(homelab.read_answer(i, output(false, ""), l.host, l.second), 100) }
+    assert l.silent(l.services) == "box" && l.silent(l.second_services) == "box2" && l.silent(l.second_threads) == "box2"
+}
+
+test "a stuck collector turns every panel old" {
+    provide { std.sys.SystemFs } {
+        let l = full()?
+        l.now += 600
+        let s = said(l, 1320.0)
+        assert s.contains("Old reading") && s.contains("No new reading since 22:04:57") && !s.contains("Live")
+        assert s.contains("All readings are old") && l.issues().len() == 1
+    }
+}
+
+test "a frame lays out and paints without text or GPU errors" {
+    provide { std.sys.SystemFs } {
+        let l = full()?
+        for w in [1320.0f32, 800.0, 420.0] {
+            for tab in [homelab.Tab.Issues, homelab.Tab.Worktrees, homelab.Tab.Services, homelab.Tab.Activity] {
+                l.tab = tab
+                let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+                let scene = ui.Scene.new<homelab.Msg>(w, 900.0)
+                let kind = scene.step_with(l, mut sh, ui.OutlineText {}, homelab.draw)
+                assert !(kind is ui.engine.FrameKind.Idle) && sh.core.gpu.error is .None && sh.core.fb.runs.len() > 10
+            }
+        }
+    }
+}
+
+test "automation filters, failed reads and stale readings" {
+    let l = homelab.Lab { host: "server-1", second: "mini", every: 10, now: 500, tab: .Automations }
+    let jobs = "[{\"host\":\"server-1\",\"name\":\"daily report\",\"source\":\"T3\",\"last\":\"yesterday\",\"due\":\"tomorrow\",\"status\":\"Late\",\"cadence\":\"daily\",\"problem\":true,\"overlap\":\"\"},{\"host\":\"Workstation\",\"name\":\"repo poll\",\"source\":\"Timer\",\"last\":\"now\",\"due\":\"soon\",\"status\":\"OK\",\"cadence\":\"hourly\",\"problem\":false,\"overlap\":\"Repo sync\"}]"
+    l.take(homelab.read_answer(14, output(true, jobs), l.host, l.second), 500)
+    for w in [1320.0f32, 420.0] {
+        l.job_filter = 1
+        let filtered = said(l, w)
+        assert filtered.contains("daily report") && !filtered.contains("repo poll")
+        l.job_filter = 2
+        assert said(l, w).contains("Possible overlap")
+        l.machine_filter = 1
+        assert said(l, w).contains("No matching schedules")
+        l.machine_filter = 0
+    }
+    l.job_filter = 3
+    l.now += 190
+    let stale = said(l, 1320.0)
+    assert stale.contains("Old reading") && stale.contains("tomorrow") && !stale.contains("repo poll")
+    l.take(homelab.read_answer(14, output(true, "[]"), l.host, l.second), l.now)
+    assert said(l, 1320.0).contains("No schedule data")
+}
+
+test "the headline leads with a lost machine, and a past moment hides what is only known now" {
+    let l = homelab.demo_lab("server-1", "mini", homelab.DEMO_NOW)
+    assert said(l, 1320.0).contains("1 issue on server-1") && said(l, 1320.0).contains("load 2.8 2.4 2.2")
+    assert said(l, 420.0).contains("/ 75% full")
+    l.expanded[1] = true
+    assert !said(l, 420.0).contains("/ 75% full")
+    l.scrub = .Some(6)
+    assert !said(l, 1320.0).contains("load 2.8 2.4 2.2") && !said(l, 1320.0).contains("GB used")
+    l.scrub = .None
+    for i in 2..7 { l.take(homelab.read_answer(i, output(false, "ssh: connect to host server-1 port 22: No route to host"), l.host, l.second), l.now) }
+    assert said(l, 1320.0).contains("server-1 cannot be reached")
+}
+
+test "the headline names an unreachable machine wherever it is in the list" {
+    let node = homelab.Issue { host: "server-1", level: .Bad, text: "Node n1 is NotReady" }
+    let lost = homelab.Issue { host: "mini", level: .Bad, text: homelab.UNREACHABLE }
+    assert homelab.headline([node.clone(), lost.clone()]) == "mini cannot be reached, 1 more issue"
+    assert homelab.headline([lost.clone()]) == "mini cannot be reached"
+    assert homelab.headline([node.clone(), node.clone()]) == "2 issues on server-1"
+}
+
+test "the time axis covers what was recorded, up to one hour" {
+    let l = homelab.demo_lab("server-1", "mini", homelab.DEMO_NOW)
+    assert l.span() == 600 && said(l, 1320.0).contains("10m ago, since this window opened")
+    for (keep, text) in [(2u64, "10s ago"), (3, "20s ago"), (6, "50s ago"), (10, "1m 30s ago")] {
+        let young = l.clone()
+        for i in 0..3 {
+            let h = young.history[i].samples
+            let few: Vec<homelab.Sample> = []
+            for k in h.len() - keep..h.len() { few.push(h[k]) }
+            young.history[i].samples = move few
+        }
+        assert said(young, 1320.0).contains("$text, since this window opened") && !said(young, 1320.0).contains("10m ago")
+        // The arrow keys stop where the recording does.
+        for _ in 0..90 { young.apply(.ScrubBy(1)) }
+        assert young.scrub == .Some(young.span() / 10)
+    }
+    let at_45m = l.clone()
+    let end = at_45m.newest()
+    for i in 0..3 {
+        let s: Vec<homelab.Sample> = []
+        for k in 0..271 { s.push(homelab.Sample { at: end - (270 - k).to_i64() * 10, cpu: 20 + (k % 50), ram: 45 }) }
+        at_45m.history[i].samples = move s
+    }
+    assert at_45m.span() == 2700 && said(at_45m, 1320.0).contains("45m ago, since this window opened")
+    let full_1h = l.clone()
+    for i in 0..3 {
+        let s: Vec<homelab.Sample> = []
+        for k in 0..361 { s.push(homelab.Sample { at: end - (360 - k).to_i64() * 10, cpu: 20 + (k % 50), ram: 45 }) }
+        full_1h.history[i].samples = move s
+    }
+    assert full_1h.span() == homelab.WINDOW_S && said(full_1h, 1320.0).contains("1h ago, scale 0–100%")
+    assert said(full_1h, 420.0).contains("1h ago")
+    full_1h.scrub = .Some(360)
+    assert said(full_1h, 1320.0).contains("1h earlier")
+    let one = l.clone()
+    for i in 0..3 { let h = one.history[i].samples; one.history[i].samples = [h[h.len() - 1]] }
+    assert said(one, 1320.0).contains("First reading, the line starts") && said(one, 420.0).contains("First reading")
+    // The pointer means the same moment as the drawing: the middle of a 40 second axis is 20 seconds ago.
+    assert homelab.plot_slot(100.0, 204.0, 40, 10) == 2 && homelab.plot_slot(0.0, 204.0, 40, 10) == 4
+    // And on a full 1-hour axis, the middle is 180 rounds (30 minutes) ago.
+    assert homelab.plot_slot(100.0, 204.0, homelab.WINDOW_S, 10) == 180
+    assert homelab.Lab { host: "server-1", second: "mini", every: 10, now: 500 }.span() == homelab.SPAN_MIN_S
+}
+
+test "only filters with entries are offered, and the chosen one stays" {
+    let l = homelab.demo_lab("server-1", "mini", homelab.DEMO_NOW)
+    l.tab = .Automations
+    let s = said(l, 1320.0)
+    assert s.contains("Overlaps") && !s.contains("OpenCode") && !s.contains("node-x")
+    l.job_filter = 5
+    assert said(l, 1320.0).contains("OpenCode") && said(l, 1320.0).contains("No matching schedules")
+}
+
+test "cli parser handles demo, init, force, daemon, collect-once, headless-render, doctor, tabs and rejects bad flags" {
+    let d = homelab.parse_cli(["--demo", "--tab", "services"])
+    assert d is .Ok(c) && c.demo && c.tab == homelab.Tab.Services && c.headless_out == ""
+    let init_f = homelab.parse_cli(["--init", "--force"])
+    assert init_f is .Ok(c) && c.init && c.force
+    let dm = homelab.parse_cli(["--daemon"])
+    assert dm is .Ok(c) && c.daemon
+    let co = homelab.parse_cli(["--collect-once"])
+    assert co is .Ok(c) && c.collect_once
+    let h = homelab.parse_cli(["--headless-render", "/tmp/out.png", "--width", "1600", "--height", "900", "--scale", "2", "--tab", "automations"])
+    assert h is .Ok(c) && c.demo && c.headless_out == "/tmp/out.png" && c.width == 1600.0 && c.height == 900.0 && c.scale == 2 && c.tab == homelab.Tab.Automations
+    let doc = homelab.parse_cli(["--doctor"])
+    assert doc is .Ok(c) && c.doctor
+    let mt = homelab.parse_cli(["--motion-trace", "--omarchy-theme"])
+    assert mt is .Ok(c) && c.motion_trace && c.demo && c.follow is .On
+    assert homelab.parse_cli(["--bogus"]) is .Err(_)
+    assert homelab.parse_cli(["--headless-render"]) is .Err(_)
+    assert homelab.parse_cli(["--scale", "3"]) is .Err(_)
+    assert homelab.parse_cli(["--tab", "nope"]) is .Err(_)
+}
+
+test "local-only lab reports no false-positive unreachable issues and shows init hint" {
+    provide { std.sys.SystemFs } {
+        let l = homelab.Lab {
+            local_name: "This PC"
+            host: ""
+            second: ""
+            every: 10
+            now: 1797977100
+            has_k3s: false
+            has_hermes: false
+            has_server_services: false
+            has_second_services: false
+            has_local_t3: false
+            has_server_t3: false
+            has_second_t3: false
+            has_local_grove: false
+            has_server_grove: false
+            has_second_grove: false
+        }
+        assert l.waiting()
+        assert !l.lost() && !l.second_lost()
+        assert l.issues().len() == 0
+        let healthy = homelab.Machine {
+            usage: .Some(18), load1: 0.4, load5: 0.3, load15: 0.2, cores: 8
+            mem_total: 16 * 1024 * 1024 * 1024, mem_free: 12 * 1024 * 1024 * 1024
+            swap_total: 0, swap_free: 0, uptime_s: 3600
+            disks: [homelab.Disk { mount: "/", used: 40 * 1024 * 1024 * 1024, free: 60 * 1024 * 1024 * 1024, total: 100 * 1024 * 1024 * 1024 }]
+        }
+        l.take(.Local(.Ok(move healthy)), 1797977098)
+        l.take(homelab.read_answer(10, output(true, std.sys.Fs.read_text("app/recorded/services2.txt")?), l.host, l.second), 1797977098)
+        assert !l.waiting()
+        assert l.issues().len() == 0
+        let s = said(l, 1320.0)
+        assert s.contains("Local-only mode") && s.contains("homelab-dash --init") && !s.contains("Cannot be reached")
+        assert !s.contains("server-1") && !s.contains("server-2")
+        // Verify all_late still fires in local-only mode when local readings go stale.
+        l.now += 600
+        assert l.issues().len() == 1 && l.issues()[0].text == "All readings are old"
+    }
+}
+
+test "Collector.Demo emits all 15 readings with default service-op params" {
+    provide { homelab.Collector.Demo } {
+        let rs = homelab.Collector.emit_round("server-1", "server-2", 1797977100)
+        assert rs is .Some(_)
+        let .Some(list) = move rs else { return }
+        assert list.len() == 15
+        let lab = homelab.Lab { host: "server-1", second: "server-2", every: homelab.EVERY_S, now: 1797977100 }
+        for r in move list { lab.take(move r, 1797977098) }
+        assert !lab.waiting()
+        assert lab.local.phase(1797977100, homelab.EVERY_S) is .Live
+        assert lab.k3s.phase(1797977100, homelab.EVERY_S) is .Live
+    }
+    provide { homelab.Collector.Live } {
+        assert homelab.Collector.emit_round("server-1", "server-2", 1797977100) is .None
+    }
+}
+
+test "demo_lab renders all five tabs cleanly at desktop and narrow widths" {
+    let l = homelab.demo_lab("server-1", "server-2", 1797977100)
+    for w in [1320.0f32, 420.0] {
+        for tab in [homelab.Tab.Issues, homelab.Tab.Worktrees, homelab.Tab.Services, homelab.Tab.Activity, homelab.Tab.Automations] {
+            l.tab = tab
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            let scene = ui.Scene.new<homelab.Msg>(w, 860.0)
+            let kind = scene.step_with(l, mut sh, ui.OutlineText {}, homelab.draw)
+            assert !(kind is ui.engine.FrameKind.Idle) && sh.core.gpu.error is .None
+        }
+    }
+}
+
+test "disabled automations, scan_every with long interval, history_keys and deterministic host order" {
+    let off = homelab.Lab {
+        local_name: "Desk"
+        primary_name: "Primary Box"
+        second_name: "Backup Box"
+        host: "server-1"
+        second: "server-2"
+        every: 300
+        now: 1000
+        tab: .Automations
+        has_automations: false
+    }
+    let disabled = said(off, 1320.0)
+    assert disabled.contains("Disabled in config.toml") && !disabled.contains("Reading schedules")
+
+    assert off.scan_every() == 300
+    assert homelab.Lab { host: "server-1", second: "", every: 10, now: 1000 }.scan_every() == homelab.GROVE_S
+
+    off.grove[0].take(.Ok(homelab.Grove { trees: [], bytes: 0, unreadable: 0 }), 800)
+    assert off.scan_phase(0) is .Live
+    off.jobs.take(.Ok([
+        homelab.Job { host: "z-extra", name: "z-job", source: "Timer", last: "-", due: "-", status: "OK", cadence: "daily", problem: false, overlap: "" }
+        homelab.Job { host: "a-extra", name: "a-job", source: "Timer", last: "-", due: "-", status: "OK", cadence: "daily", problem: false, overlap: "" }
+        homelab.Job { host: "Primary Box", name: "p-job", source: "Timer", last: "-", due: "-", status: "OK", cadence: "daily", problem: false, overlap: "" }
+    ]), 800)
+    off.has_automations = true
+    assert off.jobs.phase(off.now, off.scan_every()) is .Live
+    // Deterministic hosts: ["All hosts", "Desk", "Primary Box", "Backup Box", "a-extra", "z-extra"]
+    off.machine_filter = 2
+    let p_only = said(off, 1320.0)
+    assert p_only.contains("p-job") && !p_only.contains("a-job") && !p_only.contains("z-job")
+    off.machine_filter = 4
+    let a_only = said(off, 1320.0)
+    assert a_only.contains("a-job") && !a_only.contains("z-job") && !a_only.contains("p-job")
+
+    let keys = off.history_keys()
+    assert keys.len() == 3 && keys[0] == "local" && keys[1] == "ssh:server-1" && keys[2] == "ssh:server-2"
+    let local_keys = homelab.Lab { local_name: "Renamed", host: "", second: "", every: 10, now: 0 }.history_keys()
+    assert local_keys.len() == 3 && local_keys[0] == "local" && local_keys[1] == "" && local_keys[2] == ""
+}

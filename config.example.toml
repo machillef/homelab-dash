@@ -1,0 +1,33 @@
+# homelab-dash configuration
+# Copy to ~/.config/homelab-dash/config.toml or run `homelab-dash --init`.
+
+[general]
+interval_s = 10
+local_name = "This PC"
+
+[local]
+system_units = "systemd-journald"
+user_units = ""
+t3 = false
+grove = false
+
+[primary]
+# ssh_host = "server-1"
+# name = "server-1"
+system_units = "ssh cron"
+user_units = ""
+k3s = false
+hermes = false
+t3 = false
+grove = false
+
+[secondary]
+# ssh_host = "server-2"
+# name = "server-2"
+system_units = "ssh cron"
+user_units = ""
+t3 = false
+grove = false
+
+[automations]
+enabled = false

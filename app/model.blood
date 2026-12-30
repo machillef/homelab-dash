@@ -1,0 +1,750 @@
+/// What the dashboard knows, and how a source's text becomes it. Pure: no clock, process or
+/// window here, so the tests run on recorded answers.
+namespace homelab
+
+/// The line the remote scripts print between their parts.
+pub const CUT: str = "@@--@@"
+
+@derive(Eq, Show)
+pub struct Bad { pub why: str }
+
+pub struct Node { pub name: str, pub status: str, pub version: str }
+pub struct Pod { pub space: str, pub name: str, pub ready: str, pub status: str, pub restarts: str }
+pub struct K3s { pub nodes: Vec<Node>, pub pods: u64, pub sick: Vec<Pod> }
+
+/// One systemd unit. `since` is the Unix second it became active, 0 when unknown.
+pub struct Unit { pub name: str, pub load: str, pub active: str, pub sub: str, pub since: i64 }
+/// Failed units outside the watched list; template instances share one row.
+pub struct FailedGroup { pub name: str, pub count: u64 }
+pub struct Services { pub units: Vec<Unit>, pub failed: Vec<FailedGroup> }
+
+pub struct Link { pub name: str, pub state: str }
+@derive(std.Json)
+pub struct Task { pub title: str, pub assignee: Option<str>, pub status: str, pub started_at: Option<i64> }
+pub struct Hermes { pub gateway: Unit, pub version: str, pub agents: u64, pub links: Vec<Link>, pub tasks: Vec<Task>, pub waiting: u64, pub blocked: u64 }
+
+@derive(std.Json)
+pub struct ThreadRow { pub title: str, pub status: str, pub at: str }
+pub struct Thread { pub title: str, pub status: str, pub at: i64 }
+pub struct Threads { pub running: Vec<Thread>, pub failed: Vec<Thread> }
+
+@derive(std.Json)
+pub struct Tree { pub path: str, pub branch: str, pub bytes: u64, pub linked: bool, pub locked: bool, pub broken: bool }
+@derive(std.Json)
+struct Scan { checkouts: Vec<Tree>, unreadable: u64 }
+pub struct Grove { pub trees: Vec<Tree>, pub bytes: u64, pub unreadable: u64 }
+
+pub fn parse_grove(text: str) -> Grove fails { Bad } {
+    let scan = std.json.decode<Scan>(text) catch { _ => fail Bad { why: "Invalid Grove scan" } }
+    let g = Grove { trees: [], bytes: 0, unreadable: scan.unreadable }
+    for c in move scan.checkouts {
+        if !c.linked { continue }
+        g.bytes += c.bytes
+        g.trees.push(move c)
+    }
+    g.trees.sort_by { a, b => b.bytes.cmp(a.bytes) }
+    g
+}
+
+@derive(Copy)
+pub struct Cpu { pub busy: u64 = 0, pub total: u64 = 0 }
+pub fn Cpu.usage(c: Cpu, prev: Cpu) -> Option<u64> {
+    if prev.total == 0 || c.total <= prev.total || c.busy < prev.busy { return .None }
+    let delta = c.total - prev.total
+    .Some(std.num.min(100u64, ((c.busy - prev.busy) * 100 + delta / 2) / delta))
+}
+
+pub struct Disk { pub mount: str, pub used: u64, pub free: u64, pub total: u64 }
+pub struct Machine {
+    pub cpu: Cpu = Cpu {}, pub usage: Option<u64> = .None
+    pub load1: f64, pub load5: f64, pub load15: f64, pub cores: u64
+    pub mem_total: u64, pub mem_free: u64, pub swap_total: u64, pub swap_free: u64
+    pub uptime_s: u64
+    pub disks: Vec<Disk>
+}
+
+/// The latest answer of one source. `ok_at` is the wall clock second of the last good reading;
+/// `error` is what went wrong since, empty when the last attempt worked.
+pub struct Feed<T> { pub data: Option<T> = .None, pub ok_at: i64 = 0, pub error: str = "" }
+
+pub fn Feed.none<T>() -> Feed<T> { Feed<T> { data: .None } }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Waiting, Live, Late, Down }
+
+/// `every` is how often the source is asked. Three missed rounds make a reading late, so a stuck
+/// collector can't leave old numbers looking live.
+pub fn Feed.phase<T>(f: Feed<T>, now: i64, every: i64) -> Phase {
+    if f.error != "" { return .Down }
+    if f.data is .None { return .Waiting }
+    if now - f.ok_at > every * 3 + 5 { .Late } else { .Live }
+}
+
+pub fn Feed.take<T>(mut f: Feed<T>, move r: Result<T, str>, at: i64) {
+    match move r {
+        .Ok(v) => { f.data = .Some(move v); f.ok_at = at; f.error = "" }
+        .Err(why) => f.error = if why == "" { "The source failed without saying why" } else { move why }
+    }
+}
+
+// ---- text helpers ----
+
+fn words(line: str) -> Vec<str> { line.replace("\t", " ").split(" ").filter { w => w != "" } }
+
+fn parts(text: str, want: u64) -> Vec<str> fails { Bad } {
+    let got = text.split("$CUT\n")
+    if got.len() != want { fail Bad { why: "Expected $want parts in the answer, got ${got.len()}" } }
+    got
+}
+
+fn num(s: str, what: str) -> u64 fails { Bad } {
+    try { std.num.parse_u64(s)? } catch { _ => fail Bad { why: "$what is not a number: $s" } }
+}
+
+fn real(s: str, what: str) -> f64 fails { Bad } {
+    try { std.num.parse_f64(s)? } catch { _ => fail Bad { why: "$what is not a number: $s" } }
+}
+
+/// `sqlite3 -json` prints nothing at all for zero rows.
+fn rows<T: std.Json>(text: str, what: str) -> Vec<T> fails { Bad } {
+    let t = text.trim()
+    if t == "" { return [] }
+    try { std.json.decode<Vec<T>>(t)? } catch { _ => fail Bad { why: "$what did not answer with the expected JSON" } }
+}
+
+/// The last line that says something, for one-line error messages.
+pub fn last_line(text: str) -> str {
+    let out = ""
+    for line in text.lines() { if line.trim() != "" { out = line.trim().clone() } }
+    out
+}
+
+// ---- k3s ----
+
+/// `kubectl get pods` prints READY as `1/2`. A finished job is healthy; anything else must be
+/// Running with every container ready.
+pub fn Pod.healthy(p: Pod) -> bool {
+    if p.status == "Completed" { return true }
+    if p.status != "Running" { return false }
+    let r = p.ready.split("/")
+    r.len() == 2 && r[0] == r[1]
+}
+
+pub fn parse_k3s(text: str) -> K3s fails { Bad } {
+    let p = parts(text, 2)?
+    let k = K3s { nodes: [], pods: 0, sick: [] }
+    for line in p[0].lines() {
+        let w = words(line)
+        if w.len() == 0 { continue }
+        if w.len() < 5 { fail Bad { why: "Unexpected node line: $line" } }
+        k.nodes.push(Node { name: w[0].clone(), status: w[1].clone(), version: w[4].clone() })
+    }
+    if k.nodes.len() == 0 { fail Bad { why: "kubectl listed no nodes" } }
+    for line in p[1].lines() {
+        let w = words(line)
+        if w.len() == 0 { continue }
+        if w.len() < 5 { fail Bad { why: "Unexpected pod line: $line" } }
+        k.pods += 1
+        let pod = Pod { space: w[0].clone(), name: w[1].clone(), ready: w[2].clone(), status: w[3].clone(), restarts: w[4].clone() }
+        if !pod.healthy() { k.sick.push(move pod) }
+    }
+    k
+}
+
+// ---- systemd ----
+
+/// Blocks of `systemctl show -p Id,LoadState,ActiveState,SubState,ActiveEnterTimestamp --timestamp=unix`,
+/// one per unit with a blank line between.
+pub fn parse_units(text: str) -> Vec<Unit> fails { Bad } {
+    let out: Vec<Unit> = []
+    for block in text.split("\n\n") {
+        if block.trim() == "" { continue }
+        let u = Unit { name: "", load: "", active: "", sub: "", since: 0 }
+        for line in block.lines() {
+            let at = line.find("=") ?? continue
+            let v = line[at + 1..line.len()].clone()
+            match line[0..at].clone() {
+                "Id" => u.name = if v.ends_with(".service") { v[0..v.len() - 8].clone() } else { move v }
+                "LoadState" => u.load = move v
+                "ActiveState" => u.active = move v
+                "SubState" => u.sub = move v
+                "ActiveEnterTimestamp" => u.since = std.num.parse_i64(v.replace("@", "")) ?? 0
+                _ => ()
+            }
+        }
+        if u.name == "" || u.active == "" { fail Bad { why: "systemctl answered without a unit name or state" } }
+        out.push(move u)
+    }
+    out
+}
+
+pub fn Unit.up(u: Unit) -> bool { u.active == "active" }
+
+/// First words of `systemctl list-units --failed --plain --no-legend`, with `name@instance`
+/// folded into `name@`. Units already in `watched` are left out.
+pub fn parse_failed(text: str, watched: Vec<Unit>) -> Vec<FailedGroup> {
+    let out: Vec<FailedGroup> = []
+    for line in text.lines() {
+        let w = words(line)
+        if w.len() == 0 { continue }
+        let name = w[0].replace(".service", "")
+        if (watched.any { u => u.name == name }) { continue }
+        if (try name.find("@")).ok() is .Some(at) { name = name[0..at + 1].clone() }
+        let known = false
+        for g in mut out { if g.name == name { g.count += 1; known = true } }
+        if !known { out.push(FailedGroup { name: move name, count: 1 }) }
+    }
+    out
+}
+
+pub fn parse_services(text: str) -> Services fails { Bad } {
+    let p = parts(text, 3)?
+    let units = parse_units("${p[0]}\n\n${p[1]}")?
+    if units.len() == 0 { fail Bad { why: "systemctl listed no services" } }
+    let failed = parse_failed(p[2], units)
+    Services { units: move units, failed: move failed }
+}
+
+// ---- Hermes ----
+
+/// The unit state decides up or down. The gateway's own state file is only read for details, and
+/// only believed while the unit runs: a dead gateway leaves its last file behind.
+pub fn parse_hermes(text: str) -> Hermes fails { Bad } {
+    let p = parts(text, 3)?
+    let units = parse_units(p[0])?
+    if units.len() != 1 { fail Bad { why: "systemctl did not describe hermes-gateway" } }
+    let h = Hermes { gateway: units[0].clone(), version: "", agents: 0, links: [], tasks: [], waiting: 0, blocked: 0 }
+    if h.gateway.up() {
+        try {
+            let c = std.json.Cursor.new(std.bytes.of_str(p[1]))
+            h.version = c.opt_str("code_version")? ?? ""
+            h.agents = c.field("active_agents")?.as_u64()?
+            for name in ["discord", "telegram", "feishu", "slack"] {
+                if c.field("platforms")?.opt_field(name)? is .Some(link) {
+                    h.links.push(Link { name: name.clone(), state: link.field("state")?.as_str()? })
+                }
+            }
+        } catch { _ => fail Bad { why: "Hermes' gateway_state.json is not readable" } }
+    }
+    for t in move rows<Task>(p[2], "The Hermes task board")? {
+        if t.status == "running" { h.tasks.push(move t) } else if t.status == "blocked" { h.blocked += 1 } else { h.waiting += 1 }
+    }
+    h
+}
+
+// ---- T3 ----
+
+pub fn parse_threads(text: str) -> Threads fails { Bad } {
+    let out = Threads { running: [], failed: [] }
+    for r in move rows<ThreadRow>(text, "T3's database")? {
+        let at = try { std.time.parse_rfc3339(r.at)?.ns / 1_000_000_000 } catch { _ => fail Bad { why: "T3 gave an unreadable time: ${r.at}" } }
+        let failed = r.status == "failed"
+        let t = Thread { title: r.title.clone(), status: r.status.clone(), at }
+        if failed { out.failed.push(move t) } else { out.running.push(move t) }
+    }
+    out
+}
+
+// ---- machine ----
+
+pub fn parse_machine(text: str) -> Machine fails { Bad } {
+    let p = parts(text, 2)?
+    let m = Machine { load1: 0.0, load5: 0.0, load15: 0.0, cores: 0, mem_total: 0, mem_free: 0, swap_total: 0, swap_free: 0, uptime_s: 0, disks: [] }
+    let head = p[0].lines()
+    if head.len() < 3 { fail Bad { why: "The machine answered without load, cores or uptime" } }
+    let load = words(head[0])
+    if load.len() < 3 { fail Bad { why: "Unexpected /proc/loadavg: ${head[0]}" } }
+    m.load1 = real(load[0], "Load")?
+    m.load5 = real(load[1], "Load")?
+    m.load15 = real(load[2], "Load")?
+    m.cores = num(head[1].trim(), "Core count")?
+    m.uptime_s = real(words(head[2])[0], "Uptime")?.to_u64()
+    for i in 3..head.len() {
+        let w = words(head[i])
+        if w.len() < 2 { continue }
+        if w[0] == "cpu" {
+            if w.len() < 9 { fail Bad { why: "Incomplete /proc/stat" } }
+            // idle and iowait are not busy. Guest ticks already count in user/nice.
+            let sample = Cpu {}
+            for j in 1..9 {
+                let ticks = num(w[j], "CPU ticks")?
+                sample.total += ticks
+                if j != 4 && j != 5 { sample.busy += ticks }
+            }
+            m.usage = sample.usage(m.cpu)
+            m.cpu = sample
+            continue
+        }
+        let bytes = num(w[1], w[0])? * 1024
+        match w[0].clone() {
+            "MemTotal:" => m.mem_total = bytes
+            "MemAvailable:" => m.mem_free = bytes
+            "SwapTotal:" => m.swap_total = bytes
+            "SwapFree:" => m.swap_free = bytes
+            _ => ()
+        }
+    }
+    if m.cores == 0 || m.mem_total == 0 || m.mem_free > m.mem_total { fail Bad { why: "Invalid core or memory reading" } }
+    let seen: Vec<str> = []
+    for line in p[1].lines() {
+        let w = words(line)
+        if w.len() < 7 || w[0] == "Filesystem" { continue }
+        // Bind mounts and btrfs subvolumes repeat one device; show it once, under its first mount.
+        if !w[0].starts_with("/dev/") || seen.contains(w[0]) { continue }
+        seen.push(w[0].clone())
+        m.disks.push(Disk { mount: w[6].clone(), total: num(w[2], "Disk size")?, used: num(w[3], "Disk use")?, free: num(w[4], "Free disk")? })
+    }
+    if m.disks.len() == 0 { fail Bad { why: "df listed no disks" } }
+    m.disks.sort_by { a, b => a.mount.cmp(b.mount) }
+    m
+}
+
+@derive(Copy, Eq, Show)
+pub enum Level { Good, Warn, Bad }
+
+fn level_of(n: u64, warn: u64, bad: u64) -> Level { if n >= bad { .Bad } else if n >= warn { .Warn } else { .Good } }
+
+/// Used share as df prints it: of the space ordinary users can reach, rounded up. The levels use
+/// the printed number, so 85% never shows as fine in one place and as a warning in another.
+pub fn Disk.percent(d: Disk) -> u64 { percent_of(d.used, d.used + d.free) }
+/// Removable drives without a label mount under a long volume id; its ends are enough to tell it.
+pub fn Disk.name(d: Disk) -> str {
+    if !d.mount.starts_with("/run/media/") { return d.mount.clone() }
+    let steps = d.mount.split("/")
+    let last = steps[steps.len() - 1].clone()
+    if last.len() < 16 || !std.bytes.is_ascii(last) { return last }
+    "${last[0..4]}…${last[last.len() - 4..last.len()]}"
+}
+/// A boot partition with room left: worth one word, not a meter.
+pub fn Disk.minor(d: Disk) -> bool { d.total < 4294967296 && d.level() is .Good }
+pub fn Disk.level(d: Disk) -> Level { level_of(d.percent(), 85, 93) }
+
+pub fn Machine.mem_used(m: Machine) -> u64 { m.mem_total - m.mem_free }
+pub fn Machine.mem_level(m: Machine) -> Level { level_of(percent_of(m.mem_used(), m.mem_total), 88, 95) }
+
+/// Judged on the 15 minute load: a build that keeps every core busy for a minute is no problem.
+pub fn Machine.load_level(m: Machine) -> Level { level_of((m.load15 * 100.0 / m.cores.to_f64()).to_u64(), 100, 200) }
+
+pub fn ratio(a: u64, b: u64) -> f32 { if b == 0 { 0.0 } else { a.to_f32() / b.to_f32() } }
+
+// ---- wording ----
+
+/// `8s`, `4m`, `3h 12m`, `5d 2h`.
+pub fn span(secs: i64) -> str {
+    let s = if secs < 0 { 0i64 } else { secs }
+    if s < 60 { return "${s}s" }
+    if s < 3600 { return "${s / 60}m" }
+    if s < 86400 {
+        let m = s % 3600 / 60
+        return if m == 0 { "${s / 3600}h" } else { "${s / 3600}h ${m}m" }
+    }
+    "${s / 86400}d ${s % 86400 / 3600}h"
+}
+
+pub fn tenths(x: f64) -> str {
+    let n = (x * 10.0 + 0.5).to_u64()
+    "${n / 10}.${n % 10}"
+}
+
+/// `37 GB`, `9.1 GB`, `255 MB`, in the powers of 1024 that `df -h` and `free -h` use.
+pub fn size(bytes: u64) -> str {
+    let gb = bytes.to_f64() / 1073741824.0
+    if gb >= 100.0 { return "${(gb + 0.5).to_u64()} GB" }
+    if gb >= 1.0 { return "${tenths(gb)} GB" }
+    "${bytes / 1048576} MB"
+}
+
+/// df rounds the percentage up, and so does this.
+pub fn percent_of(used: u64, total: u64) -> u64 { if total == 0 { 0 } else { (used * 100 + total - 1) / total } }
+
+// ---- everything together ----
+
+@derive(std.Json)
+pub struct Job {
+    pub host: str, pub name: str, pub source: str, pub cadence: str
+    pub last: str, pub due: str, pub status: str, pub problem: bool, pub overlap: str
+}
+
+pub fn parse_jobs(text: str) -> Vec<Job> fails { Bad } {
+    let jobs = rows<Job>(text, "Automations")?
+    if jobs.len() == 0 { fail Bad { why: "No schedule data" } }
+    jobs
+}
+
+pub enum Reading {
+    Jobs(Result<Vec<Job>, str>)
+    Grove(u64, Result<Grove, str>)
+    LocalServices(Result<Services, str>)
+    K3s(Result<K3s, str>)
+    Hermes(Result<Hermes, str>)
+    Services(Result<Services, str>)
+    ServerThreads(Result<Threads, str>)
+    LocalThreads(Result<Threads, str>)
+    Server(Result<Machine, str>)
+    Local(Result<Machine, str>)
+    Second(Result<Machine, str>)
+    SecondServices(Result<Services, str>)
+    SecondThreads(Result<Threads, str>)
+}
+
+@derive(Copy, Eq)
+pub enum Tab { Issues, Worktrees, Services, Activity, Automations }
+
+/// How much past the plots show (1 hour).
+pub const WINDOW_S: i64 = 3600
+pub const SPAN_MIN_S: i64 = 10
+
+/// One reading's CPU and memory use in percent, and when it came.
+@derive(Copy, Eq)
+pub struct Sample { pub at: i64, pub cpu: u64, pub ram: u64 }
+pub struct History { pub samples: Vec<Sample> = [] }
+
+/// Keeps one window of readings and the one just before it, so the plot can slide it out.
+pub fn History.record(mut h: History, m: Machine, at: i64, every: i64) {
+    let .Some(cpu) = m.usage else { return }
+    if h.samples.len() > 0 && at <= h.samples[h.samples.len() - 1].at { return }
+    if h.samples.len() == 0 && every > 0 { h.samples.reserve((WINDOW_S / every + 2).to_u64()) }
+    h.samples.retain { s => s.at >= at - WINDOW_S - every }
+    h.samples.push(Sample { at, cpu, ram: percent_of(m.mem_used(), m.mem_total) })
+}
+
+/// The reading closest to `at`, or none when the machine was silent then.
+pub fn History.near(h: History, at: i64, every: i64) -> Option<Sample> {
+    let best: Option<Sample> = .None
+    for s in h.samples {
+        let far = (s.at - at).abs()
+        if far > every / 2 + 1 { continue }
+        if best is .Some(b) && (b.at - at).abs() <= far { continue }
+        best = .Some(s)
+    }
+    best
+}
+
+pub struct Lab {
+    pub tab: Tab = .Issues
+    pub palette: Palette = Palette.builtin(false)
+    /// The past moment under the pointer, in rounds before the newest reading.
+    pub scrub: Option<i64> = .None
+    pub jobs: Feed<Vec<Job>> = Feed.none<Vec<Job>>()
+    pub machine_filter: u64 = 0
+    pub job_filter: u64 = 0
+    pub expanded: Vec<bool> = [false, false, false]
+    pub grove: Vec<Feed<Grove>> = [Feed.none<Grove>(), Feed.none<Grove>(), Feed.none<Grove>()]
+    pub history: Vec<History> = [History {}, History {}, History {}]
+    pub local_services: Feed<Services> = Feed.none<Services>()
+    pub local_name: str = "This PC"
+    pub primary_name: str = ""
+    pub second_name: str = ""
+    pub host: str
+    /// The smaller always-on server: machine, services and T3 threads only.
+    pub second: str
+    pub every: i64
+    pub now: i64 = 0
+    /// Seconds east of UTC, for the clock and the "last good" times.
+    pub zone: i64 = 0
+    pub has_k3s: bool = true
+    pub has_hermes: bool = true
+    pub has_local_services: bool = true
+    pub has_server_services: bool = true
+    pub has_second_services: bool = true
+    pub has_local_t3: bool = true
+    pub has_server_t3: bool = true
+    pub has_second_t3: bool = true
+    pub has_local_grove: bool = true
+    pub has_server_grove: bool = true
+    pub has_second_grove: bool = true
+    pub has_automations: bool = true
+    pub k3s: Feed<K3s> = Feed.none<K3s>()
+    pub hermes: Feed<Hermes> = Feed.none<Hermes>()
+    pub services: Feed<Services> = Feed.none<Services>()
+    pub server_threads: Feed<Threads> = Feed.none<Threads>()
+    pub local_threads: Feed<Threads> = Feed.none<Threads>()
+    pub server: Feed<Machine> = Feed.none<Machine>()
+    pub local: Feed<Machine> = Feed.none<Machine>()
+    pub second_machine: Feed<Machine> = Feed.none<Machine>()
+    pub second_services: Feed<Services> = Feed.none<Services>()
+    pub second_threads: Feed<Threads> = Feed.none<Threads>()
+}
+
+/// Use the full interval when possible, the short in-command sample on startup or reconnect.
+fn update_machine(mut feed: Feed<Machine>, mut hist: History, move result: Result<Machine, str>, at: i64, every: i64) {
+    match move result {
+        .Err(e) => feed.take(.Err(move e), at)
+        .Ok(m) => {
+            if feed.phase(at, every) is .Live && feed.data is .Some(prev) && m.uptime_s >= prev.uptime_s {
+                if m.cpu.usage(prev.cpu) is .Some(p) { m.usage = .Some(p) }
+            }
+            hist.record(m, at, every)
+            feed.take(.Ok(move m), at)
+        }
+    }
+}
+
+/// The newest reading of any machine, 0 before the first.
+pub fn Lab.newest(l: Lab) -> i64 {
+    let at = 0i64
+    for h in l.history { if h.samples.len() > 0 { at = std.num.max(at, h.samples[h.samples.len() - 1].at) } }
+    at
+}
+
+/// Seconds the time axis covers: what has been recorded, up to one hour. A lone first reading has no
+/// past, so the axis starts at one round.
+pub fn Lab.span(l: Lab) -> i64 {
+    let first = l.head()
+    for h in l.history { if h.samples.len() > 0 { first = std.num.min(first, h.samples[0].at) } }
+    std.num.clamp(l.head() - first, SPAN_MIN_S, WINDOW_S)
+}
+
+/// The moment at the plots' right edge. It waits for the next reading, then for a silent lab moves on.
+pub fn Lab.head(l: Lab) -> i64 { std.num.max(l.newest(), l.now - l.every * 2) }
+
+/// Counts back from the plots' right edge, so the pointer and the drawing mean the same moment, also when
+/// readings have stopped and the edge has moved on.
+pub fn Lab.picked(l: Lab) -> Option<i64> { if l.scrub is .Some(k) { .Some(l.head() - k * l.every) } else { .None } }
+
+/// The last full hour. Plot positions count from here: a 32-bit float holds a second of a day only to
+/// 4 ms, and on a young axis that already shows as a tremble.
+pub fn Lab.hour(l: Lab) -> i64 { l.now / 3600 * 3600 }
+
+/// Moves the picked moment `by` rounds into the past, or back out to now.
+pub fn Lab.step_scrub(mut l: Lab, by: i64) {
+    let k = (l.scrub ?? (if by > 0 { 0i64 } else { -1i64 })) + by
+    l.scrub = if k < 0 || l.newest() == 0 { .None } else { .Some(std.num.min(k, l.span() / l.every)) }
+}
+
+pub fn Lab.take(mut l: Lab, move r: Reading, at: i64) {
+    match move r {
+        .Jobs(x) => l.jobs.take(move x, at)
+        .Grove(i, x) => l.grove[i].take(move x, at)
+        .LocalServices(x) => l.local_services.take(move x, at)
+        .K3s(x) => l.k3s.take(move x, at)
+        .Hermes(x) => l.hermes.take(move x, at)
+        .Services(x) => l.services.take(move x, at)
+        .ServerThreads(x) => l.server_threads.take(move x, at)
+        .LocalThreads(x) => l.local_threads.take(move x, at)
+        .Server(x) => update_machine(mut l.server, mut l.history[1], move x, at, l.every)
+        .Local(x) => update_machine(mut l.local, mut l.history[0], move x, at, l.every)
+        .Second(x) => update_machine(mut l.second_machine, mut l.history[2], move x, at, l.every)
+        .SecondServices(x) => l.second_services.take(move x, at)
+        .SecondThreads(x) => l.second_threads.take(move x, at)
+    }
+}
+
+pub struct Issue { pub host: str, pub level: Level, pub text: str }
+
+pub fn Lab.history_keys(l: Lab) -> Vec<str> {
+    [
+        "local"
+        if l.host == "" { "" } else { "ssh:${l.host}" }
+        if l.second == "" { "" } else { "ssh:${l.second}" }
+    ]
+}
+
+pub fn Lab.names(l: Lab) -> Vec<str> {
+    let local = if l.local_name != "" { l.local_name.clone() } else { "This PC" }
+    let primary = if l.primary_name != "" { l.primary_name.clone() } else { l.host.clone() }
+    let second = if l.second_name != "" { l.second_name.clone() } else { l.second.clone() }
+    [local, primary, second]
+}
+
+fn machine_issues(mut out: Vec<Issue>, f: Feed<Machine>, name: str, now: i64, every: i64) {
+    if !(f.phase(now, every) is .Live) { return }
+    let .Some(m) = f.data else { return }
+    if !(m.load_level() is .Good) { out.push(Issue { host: name.clone(), level: m.load_level(), text: "Load ${tenths(m.load15)} over 15 minutes on ${m.cores} cores" }) }
+    if !(m.mem_level() is .Good) { out.push(Issue { host: name.clone(), level: m.mem_level(), text: "Memory ${percent_of(m.mem_used(), m.mem_total)}% used" }) }
+    for d in m.disks {
+        if !(d.level() is .Good) { out.push(Issue { host: name.clone(), level: d.level(), text: "Disk ${d.name()} ${d.percent()}% used, ${size(d.free)} free" }) }
+    }
+}
+
+fn thread_issues(mut out: Vec<Issue>, f: Feed<Threads>, name: str, now: i64, every: i64) {
+    if !(f.phase(now, every) is .Live) { return }
+    let .Some(t) = f.data else { return }
+    if t.failed.len() > 0 { out.push(Issue { host: name.clone(), level: .Warn, text: "${t.failed.len()} failed T3 ${plural(t.failed.len(), "thread")}: ${t.failed[0].title}" }) }
+}
+
+fn service_issues(mut out: Vec<Issue>, f: Feed<Services>, name: str, now: i64, every: i64) {
+    if !(f.phase(now, every) is .Live) { return }
+    let .Some(s) = f.data else { return }
+    for u in s.units { if !u.up() { out.push(Issue { host: name.clone(), level: .Bad, text: "${u.name}: ${if u.load == "not-found" { "not installed" } else { u.active.clone() }}" }) } }
+    let n: u64 = 0
+    let most = FailedGroup { name: "", count: 1 }
+    for g in s.failed { n += g.count; if g.count > most.count { most = g.clone() } }
+    let which = if n == 1 { ": ${s.failed[0].name}" } else if most.count > 1 { ", ${most.count} of them ${most.name}" } else { "" }
+    if n > 0 { out.push(Issue { host: name.clone(), level: .Warn, text: "$n failed systemd ${plural(n, "unit")}$which" }) }
+}
+
+pub fn plural(n: u64, word: str) -> str { if n == 1 { word.clone() } else { "${word}s" } }
+
+fn quiet<T>(mut out: Vec<Issue>, f: Feed<T>, host: str, name: str, now: i64, every: i64) {
+    match f.phase(now, every) {
+        .Down => out.push(Issue { host: host.clone(), level: .Bad, text: "$name: no answer" })
+        .Late => out.push(Issue { host: host.clone(), level: .Bad, text: "$name: reading is old" })
+        _ => ()
+    }
+}
+
+/// No connection, or a connection that never answered: the machine's fault, not the source's.
+fn no_route<T>(f: Feed<T>) -> bool { f.error.starts_with("Cannot reach ") }
+fn away<T>(f: Feed<T>) -> bool { no_route(f) || f.error.starts_with("No answer from ") }
+/// `away`, and the error `answer` wrote names exactly this host.
+fn unheard<T>(f: Feed<T>, host: str) -> bool { f.error.starts_with("Cannot reach $host: ") || f.error.starts_with("No answer from $host within ") }
+
+/// Counts unanswered and total enabled checks on the primary server, and whether any refused connection.
+fn Lab.server_checks(l: Lab) -> (u64, u64, bool) {
+    if l.host == "" { return (0, 0, false) }
+    let total = 1u64
+    let gone = if away(l.server) { 1u64 } else { 0u64 }
+    let refused = no_route(l.server)
+    if l.has_k3s { total += 1; if away(l.k3s) { gone += 1 }; if no_route(l.k3s) { refused = true } }
+    if l.has_hermes { total += 1; if away(l.hermes) { gone += 1 }; if no_route(l.hermes) { refused = true } }
+    if l.has_server_services { total += 1; if away(l.services) { gone += 1 }; if no_route(l.services) { refused = true } }
+    if l.has_server_t3 { total += 1; if away(l.server_threads) { gone += 1 }; if no_route(l.server_threads) { refused = true } }
+    (gone, total, refused)
+}
+
+pub fn Lab.lost(l: Lab) -> bool {
+    let (gone, total, _) = l.server_checks()
+    total > 0 && gone == total
+}
+
+/// One dead server is one problem, however many panels it empties. True when that is what happened,
+/// and then the panels it silenced don't raise themselves.
+fn host_issue(mut out: Vec<Issue>, l: Lab, name: str) -> bool {
+    let (gone, total, refused) = l.server_checks()
+    if total == 0 || (gone != total && !refused) { return false }
+    out.push(Issue { host: name.clone(), level: .Bad, text: if gone == total { UNREACHABLE } else { "Cannot be reached for $gone of $total checks" } })
+    true
+}
+
+pub fn Lab.second_lost(l: Lab) -> bool {
+    if l.second == "" { return false }
+    let total = 1u64
+    let gone = if away(l.second_machine) { 1u64 } else { 0u64 }
+    if l.has_second_services { total += 1; if away(l.second_services) { gone += 1 } }
+    if l.has_second_t3 { total += 1; if away(l.second_threads) { gone += 1 } }
+    gone == total
+}
+
+pub fn Lab.scan_every(l: Lab) -> i64 { std.num.max(GROVE_S, l.every) }
+
+/// A minute-old scan can outlive the machine's connection.
+pub fn Lab.scan_phase(l: Lab, i: u64) -> Phase {
+    let phase = l.grove[i].phase(l.now, l.scan_every())
+    if phase is .Live && ((i == 1 && l.lost()) || (i == 2 && l.second_lost())) { return .Late }
+    phase
+}
+
+/// The host a card's reading comes from when that whole host is silent, else empty.
+pub fn Lab.silent<T>(l: Lab, f: Feed<T>) -> str {
+    if l.lost() && unheard(f, l.host) { return l.host.clone() }
+    if l.second_lost() && unheard(f, l.second) { return l.second.clone() }
+    ""
+}
+
+/// Every reading is old at once: the collector is stuck, or this PC just woke up.
+fn all_late(l: Lab) -> bool {
+    let (n, e) = (l.now, l.every)
+    if !(l.local.phase(n, e) is .Late) { return false }
+    if l.has_local_services && !(l.local_services.phase(n, e) is .Late) { return false }
+    if l.has_local_t3 && !(l.local_threads.phase(n, e) is .Late) { return false }
+    if l.host != "" {
+        if !(l.server.phase(n, e) is .Late) { return false }
+        if l.has_k3s && !(l.k3s.phase(n, e) is .Late) { return false }
+        if l.has_hermes && !(l.hermes.phase(n, e) is .Late) { return false }
+        if l.has_server_services && !(l.services.phase(n, e) is .Late) { return false }
+        if l.has_server_t3 && !(l.server_threads.phase(n, e) is .Late) { return false }
+    }
+    if l.second != "" {
+        if !(l.second_machine.phase(n, e) is .Late) { return false }
+        if l.has_second_services && !(l.second_services.phase(n, e) is .Late) { return false }
+        if l.has_second_t3 && !(l.second_threads.phase(n, e) is .Late) { return false }
+    }
+    true
+}
+
+/// The text of an unreachable machine's issue. The headline leads with it.
+pub const UNREACHABLE: str = "Cannot be reached"
+
+/// What needs a look, worst first. Only live readings count; a source that is not live is itself
+/// an issue, so silence never reads as health.
+pub fn Lab.issues(l: Lab) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    let (now, every) = (l.now, l.every)
+    if all_late(l) {
+        out.push(Issue { host: "Home Lab", level: .Bad, text: "All readings are old" })
+        return out
+    }
+    let names = l.names()
+    let lost = if l.host != "" { host_issue(mut out, l, names[1]) } else { false }
+    quiet(mut out, l.local, names[0], "Metrics", now, every)
+    if l.has_local_services { quiet(mut out, l.local_services, names[0], "Services", now, every) }
+    if l.has_local_grove { quiet(mut out, l.grove[0], names[0], "Grove", now, l.scan_every()) }
+    if l.has_local_t3 { quiet(mut out, l.local_threads, names[0], "T3", now, every) }
+    if l.host != "" {
+        if !(lost && away(l.server)) { quiet(mut out, l.server, names[1], "Metrics", now, every) }
+        if l.has_server_grove && !l.lost() { quiet(mut out, l.grove[1], names[1], "Grove", now, l.scan_every()) }
+        if l.has_k3s && !(lost && away(l.k3s)) { quiet(mut out, l.k3s, names[1], "k3s", now, every) }
+        if l.has_hermes && !(lost && away(l.hermes)) { quiet(mut out, l.hermes, names[1], "Hermes", now, every) }
+        if l.has_server_services && !(lost && away(l.services)) { quiet(mut out, l.services, names[1], "Services", now, every) }
+        if l.has_server_t3 && !(lost && away(l.server_threads)) { quiet(mut out, l.server_threads, names[1], "T3", now, every) }
+    }
+    if l.second != "" {
+        if l.second_lost() {
+            out.push(Issue { host: names[2].clone(), level: .Bad, text: UNREACHABLE })
+        } else {
+            quiet(mut out, l.second_machine, names[2], "Metrics", now, every)
+            if l.has_second_services { quiet(mut out, l.second_services, names[2], "Services", now, every) }
+            if l.has_second_t3 { quiet(mut out, l.second_threads, names[2], "T3", now, every) }
+        }
+        if l.has_second_grove && !l.second_lost() { quiet(mut out, l.grove[2], names[2], "Grove", now, l.scan_every()) }
+    }
+    if l.host != "" && l.has_k3s && l.k3s.phase(now, every) is .Live { if l.k3s.data is .Some(k) {
+        for n in k.nodes { if n.status != "Ready" { out.push(Issue { host: names[1].clone(), level: .Bad, text: "Node ${n.name} is ${n.status}" }) } }
+        if k.sick.len() > 0 { out.push(Issue { host: names[1].clone(), level: .Bad, text: "${k.sick.len()} unhealthy ${plural(k.sick.len(), "pod")}" }) }
+    } }
+    if l.host != "" && l.has_hermes && l.hermes.phase(now, every) is .Live { if l.hermes.data is .Some(h) {
+        if !h.gateway.up() { out.push(Issue { host: names[1].clone(), level: .Bad, text: "Hermes gateway is ${h.gateway.active}" }) }
+    } }
+    if l.has_local_services { service_issues(mut out, l.local_services, names[0], now, every) }
+    if l.host != "" && l.has_server_services { service_issues(mut out, l.services, names[1], now, every) }
+    if l.second != "" && l.has_second_services { service_issues(mut out, l.second_services, names[2], now, every) }
+    if l.host != "" { machine_issues(mut out, l.server, names[1], now, every) }
+    if l.second != "" { machine_issues(mut out, l.second_machine, names[2], now, every) }
+    machine_issues(mut out, l.local, names[0], now, every)
+    if l.host != "" && l.has_server_t3 { thread_issues(mut out, l.server_threads, names[1], now, every) }
+    if l.second != "" && l.has_second_t3 { thread_issues(mut out, l.second_threads, names[2], now, every) }
+    if l.has_local_t3 { thread_issues(mut out, l.local_threads, names[0], now, every) }
+    let sorted: Vec<Issue> = []
+    for i in out { if i.level is .Bad { sorted.push(i.clone()) } }
+    for i in out { if !(i.level is .Bad) { sorted.push(i.clone()) } }
+    sorted
+}
+
+pub fn Lab.waiting(l: Lab) -> bool {
+    let (n, e) = (l.now, l.every)
+    if l.local.phase(n, e) is .Waiting { return true }
+    if l.has_local_services && l.local_services.phase(n, e) is .Waiting { return true }
+    if l.has_local_t3 && l.local_threads.phase(n, e) is .Waiting { return true }
+    if l.has_local_grove && l.grove[0].phase(n, l.scan_every()) is .Waiting { return true }
+    if l.host != "" {
+        if l.server.phase(n, e) is .Waiting { return true }
+        if l.has_k3s && l.k3s.phase(n, e) is .Waiting { return true }
+        if l.has_hermes && l.hermes.phase(n, e) is .Waiting { return true }
+        if l.has_server_services && l.services.phase(n, e) is .Waiting { return true }
+        if l.has_server_t3 && l.server_threads.phase(n, e) is .Waiting { return true }
+        if l.has_server_grove && l.grove[1].phase(n, l.scan_every()) is .Waiting { return true }
+    }
+    if l.second != "" {
+        if l.second_machine.phase(n, e) is .Waiting { return true }
+        if l.has_second_services && l.second_services.phase(n, e) is .Waiting { return true }
+        if l.has_second_t3 && l.second_threads.phase(n, e) is .Waiting { return true }
+        if l.has_second_grove && l.grove[2].phase(n, l.scan_every()) is .Waiting { return true }
+    }
+    false
+}
+
+/// `14:02:11` in the lab's zone.
+pub fn Lab.clock(l: Lab, at: i64) -> str {
+    std.time.format_time(std.time.at_offset(std.time.Timestamp { ns: at * 1_000_000_000 }, l.zone).time)
+}
