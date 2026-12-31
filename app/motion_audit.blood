@@ -110,6 +110,22 @@ fn Rig.meter(r: Rig) -> f32 {
     fill
 }
 
+/// Sum the lit parts of the second host's free-disk segments in the encoded frame.
+fn Rig.free_disk(r: Rig) -> f32 {
+    let hosts = ui.key("root").child("mission-page").child("stage").index(tab_ix(.Mission)).child("hosts")
+    let .Some(box) = r.scene.rect_of(hosts.child("host").index(1).child("free").child("disk").child("meter")) else { return 0.0 }
+    // Subtract the ten full-height tracks from the combined stroke lengths.
+    let lit = -10.0f32 * box.h
+    for s in r.sh.core.fb.strokes {
+        let c = std.simd.f32x4.to_array(s.ctrl)
+        let e = std.simd.f32x4.to_array(s.end_w)
+        if c[0] >= box.x && c[0] < box.right() && (std.num.max(c[1], e[1]) - box.y - box.h).abs() <= 0.5 {
+            lit += (c[1] - e[1]).abs()
+        }
+    }
+    lit
+}
+
 /// Where the plot's tallest CPU point is drawn: one reading, followed as the time axis slides.
 fn Rig.peak_x(r: Rig) -> f32 {
     let best = ui.Rect.new(0.0, 100000.0, 0.0, 0.0)
@@ -183,6 +199,14 @@ pub fn run_motion_trace(limit: u64 = LAST_FRAME) -> (bool, Vec<Check>, str) {
     let meters = r.watch { x => { peaks.push(x.peak_x()); x.meter() } }
     judge(mut out, "disk meter", meters, BUDGET_DATA_MS)
     judge(mut out, "time axis", peaks, BUDGET_DATA_MS)
+    r.send(.Select(.Mission))
+    r.settle()
+    next_round(mut r, 342)
+    let free = r.watch { x => x.free_disk() }
+    judge(mut out, "disk headroom", free, BUDGET_DATA_MS)
+    out.push(within("M1 target", "free disk, pt from expected 118/460", (r.free_disk() - GAUGE_H * 10.0 * 118.0 / 460.0).abs(), 0.05))
+    r.send(.Select(.Issues))
+    r.settle()
 
     // A young axis still grows: with every reading the whole past draws together.
     let y = demo_rig(1320.0, limit)
@@ -242,7 +266,7 @@ pub fn run_motion_trace(limit: u64 = LAST_FRAME) -> (bool, Vec<Check>, str) {
 
     // A tab switch and a picked moment are there on the next frame and then hold still.
     r.settle()
-    for (what, m) in [("tab switch", Msg.Select(.Services)), ("back to Issues", Msg.Select(.Issues)), ("picked moment", Msg.Scrub(.Some(12)))] {
+    for (what, m) in [("Mission Control", Msg.Select(.Mission)), ("tab switch", Msg.Select(.Services)), ("back to Issues", Msg.Select(.Issues)), ("picked moment", Msg.Scrub(.Some(12)))] {
         r.send(m)
         let _ = r.frame()
         let (first, runs) = (r.picture(), r.sh.core.fb.runs.len())

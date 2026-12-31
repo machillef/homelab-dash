@@ -24,9 +24,20 @@ pub struct Task { pub title: str, pub assignee: Option<str>, pub status: str, pu
 pub struct Hermes { pub gateway: Unit, pub version: str, pub agents: u64, pub links: Vec<Link>, pub tasks: Vec<Task>, pub waiting: u64, pub blocked: u64 }
 
 @derive(std.Json)
-pub struct ThreadRow { pub title: str, pub status: str, pub at: str }
-pub struct Thread { pub title: str, pub status: str, pub at: i64 }
-pub struct Threads { pub running: Vec<Thread>, pub failed: Vec<Thread> }
+pub struct ThreadRow {
+    pub title: str, pub status: str, pub at: str
+    pub agent: Option<str>, pub project: Option<str>, pub branch: Option<str>, pub pr: Option<u64>
+    pub request: Option<str>, pub activity: Option<str>
+}
+pub struct Thread {
+    pub title: str, pub status: str, pub at: i64
+    pub agent: str = "T3", pub project: str = "", pub branch: str = "", pub pr: u64 = 0
+    pub request: i64 = 0, pub activity: i64 = 0
+}
+pub struct Threads {
+    pub running: Vec<Thread>, pub failed: Vec<Thread>, pub finished: Vec<Thread> = []
+    pub requests_known: bool = false
+}
 
 @derive(std.Json)
 pub struct Tree { pub path: str, pub branch: str, pub bytes: u64, pub linked: bool, pub locked: bool, pub broken: bool }
@@ -237,10 +248,20 @@ pub fn parse_hermes(text: str) -> Hermes fails { Bad } {
 pub fn parse_threads(text: str) -> Threads fails { Bad } {
     let out = Threads { running: [], failed: [] }
     for r in move rows<ThreadRow>(text, "T3's database")? {
-        let at = try { std.time.parse_rfc3339(r.at)?.ns / 1_000_000_000 } catch { _ => fail Bad { why: "T3 gave an unreadable time: ${r.at}" } }
-        let failed = r.status == "failed"
-        let t = Thread { title: r.title.clone(), status: r.status.clone(), at }
-        if failed { out.failed.push(move t) } else { out.running.push(move t) }
+        if r.status == "coverage" { out.requests_known = true; continue }
+        let at = try { std.time.parse_rfc3339(r.at)?.ns / 1_000_000_000 } catch { _ => fail Bad { why: "T3 gave an unreadable time" } }
+        let t = Thread {
+            title: r.title.clone(), status: r.status.clone(), at
+            agent: r.agent ?? "T3", project: r.project ?? "", branch: r.branch ?? "", pr: r.pr ?? 0
+        }
+        if r.activity is .Some(s) && (try std.time.parse_rfc3339(s)) is .Ok(stamp) { t.activity = stamp.ns / 1_000_000_000 }
+        if r.request is .Some(s) && (try std.time.parse_rfc3339(s)) is .Ok(stamp) { t.request = stamp.ns / 1_000_000_000 }
+        match r.status.clone() {
+            "failed" => out.failed.push(move t)
+            "completed" => out.finished.push(move t)
+            "running" | "waiting" | "preparing" | "queued" | "starting" => out.running.push(move t)
+            _ => ()
+        }
     }
     out
 }
@@ -371,7 +392,11 @@ pub fn parse_jobs(text: str) -> Vec<Job> fails { Bad } {
     jobs
 }
 
+@derive(std.Json)
+pub struct Playable { pub project: str, pub revision: str, pub verified_at: i64, pub playable: bool }
+
 pub enum Reading {
+    Build(Option<Playable>)
     Jobs(Result<Vec<Job>, str>)
     Grove(u64, Result<Grove, str>)
     LocalServices(Result<Services, str>)
@@ -388,7 +413,7 @@ pub enum Reading {
 }
 
 @derive(Copy, Eq)
-pub enum Tab { Issues, Worktrees, Services, Activity, Automations }
+pub enum Tab { Issues, Worktrees, Services, Activity, Automations, Mission }
 
 /// How much past the plots show (1 hour).
 pub const WINDOW_S: i64 = 3600
@@ -422,6 +447,7 @@ pub fn History.near(h: History, at: i64, every: i64) -> Option<Sample> {
 
 pub struct Lab {
     pub tab: Tab = .Issues
+    pub build: Option<Playable> = .None
     pub palette: Palette = Palette.builtin(false)
     /// The past moment under the pointer, in rounds before the newest reading.
     pub scrub: Option<i64> = .None
@@ -514,6 +540,7 @@ pub fn Lab.step_scrub(mut l: Lab, by: i64) {
 
 pub fn Lab.take(mut l: Lab, move r: Reading, at: i64) {
     match move r {
+        .Build(x) => l.build = move x
         .Jobs(x) => l.jobs.take(move x, at)
         .Grove(i, x) => l.grove[i].take(move x, at)
         .LocalServices(x) => l.local_services.take(move x, at)

@@ -45,10 +45,26 @@ SSH uses your own `~/.ssh/config` and keys and never prompts for passwords.
 
 ## Overview
 
-- **Tabs:** **Issues** (`1`), **Worktrees** (`2`), **Services** (`3`, including k3s), **Activity** (`4`, T3 and Hermes), and **Automations** (`5`, labeled **Jobs** on narrow screens).
+- **Tabs:** **Issues** (`1`), **Worktrees** (`2`), **Services** (`3`, including k3s), **Activity** (`4`, T3 and Hermes), **Automations** (`5`, labeled **Jobs** on narrow screens) and **Mission Control** (`6`).
 - **Sticky header:** The verdict and tabs stay pinned while each tab scrolls underneath. Machine cards live on the **Issues** tab.
 - **Shared timeline:** All machines share one time axis. Hover over a plot or use arrow keys to inspect every machine at the same past moment; `Escape` returns to live view.
-- **Responsive layout:** Below 1160 px columns stack into rows. **Details** opens a machine's load averages and disks.
+- **Responsive layout:** Issues opens with CPU, RAM and disks for each machine. Below 1160 px columns stack into rows. **Details** adds load averages and the worktree link. Wider windows show the five-minute change in percentage points when both samples are available.
+
+## Mission Control
+
+Press `6` or launch `homelab-dash --demo --tab mission`. Press `1` to return to the resource board.
+
+- **Needs you** counts runs with an unresolved input or approval request on the current run in a fresh T3 reading. Old readings, generic waiting states and long runtimes cannot trigger it. A missing request table falls back to basic activity and marks request status unavailable.
+- **Hosts** show idle CPU share, available RAM and free space on the fullest data disk. Each segment represents 10% free. An old reading keeps its timestamp and loses its status colors. Active T3 runs and Hermes tasks appear below the gauges. **Quiet** means the latest recorded run item is at least 15 minutes old. A background job can still be healthy.
+- **Finished** shows up to six recent successes or failures from the latest runs of non-archived T3 threads within 24 hours. Settled failures stay out of the list. Project, branch and the first linked PR come from thread metadata when available. Quota is unavailable without a safe local source.
+
+The optional last playable build comes from a local playtest report at `$XDG_STATE_HOME/homelab-dash/verified-playable.json` (default under `~/.local/state`). A playtest process can write the following record after verifying a build. Use Unix seconds for `verified_at` and 7–64 hexadecimal digits for the revision.
+
+```json
+{"project":"Atlas","revision":"a71d8f2","verified_at":1797974580,"playable":true}
+```
+
+The dashboard reads at most 4 KiB during the background scan. A missing, invalid, future-dated or unsuccessful report shows as unavailable. The dashboard never starts a build or changes an agent.
 
 ## Background Collector Service & 1-Hour History
 
@@ -94,7 +110,7 @@ All checks are read-only and run at low priority. Core metrics refresh every 10 
 | Services | `systemctl show` for configured units, `systemctl list-units --failed` |
 | k3s (optional) | `kubectl get nodes`, `kubectl get pods -A` |
 | Hermes (optional) | `systemctl --user show hermes-gateway`, `gateway_state.json`, `kanban.db` |
-| T3 (optional) | `~/.t3/userdata/statev2.sqlite` (last run of unsettled threads) |
+| T3 (optional) | `~/.t3/userdata/statev2.sqlite` (thread metadata, latest run, pending request and activity timestamps) |
 | Worktrees (optional) | `~/.local/bin/grove --json` from [Grove](https://github.com/machillef/grove) |
 | Automations (optional) | `systemctl list-timers`, `crontab -l`, optional `kubectl get cronjobs` |
 
@@ -105,7 +121,7 @@ Missing optional tools (k3s, Hermes, T3, Grove) leave the remaining panels worki
 ## Prerequisites & Development
 
 - **Linux** with [Blood](https://blood-lang.org) `0.0.28+`, `libwgpu_native.so` (on the library path or via `WGPU_LIB=/path/to/libwgpu_native.so`), and `ssh` (for remote hosts).
-- Layout: `core/` (`homelab_core`: pure-`std` config, 4-byte ring buffer, binary CRC32C store, metrics), `collector/` (`homelab-collector`: standalone pure-`std` daemon), and `app/` (`homelab-dash`: GUI). Unit tests run on sanitized fixtures in `app/recorded/`.
+- Layout: `core/` (`homelab_core`: pure-`std` config, 4-byte ring buffer, binary CRC32C store, metrics), `collector/` (`homelab-collector`: standalone pure-`std` daemon), and `app/` (`homelab-dash`: GUI). Tests use sanitized fixtures and the `sqlite3` CLI with a temporary database. No T3 installation is needed.
 
 ```sh
 blood test                                                   # full workspace unit tests
@@ -114,7 +130,7 @@ blood test                                                   # full workspace un
 Headless checks need no window, network, or live hosts and exit non-zero on findings:
 
 ```sh
-homelab-dash --headless-render /tmp/frames --omarchy-theme   # every tab, theme, and width + lint gates
+homelab-dash --headless-render /tmp/frames --omarchy-theme   # every tab, pressure, outage and recovery + lint gates
 homelab-dash --motion-trace                                  # animations at 120 Hz against limits
 homelab-dash --demo --inspect --omarchy-theme                # rects and findings for one page
 ```

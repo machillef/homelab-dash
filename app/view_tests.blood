@@ -134,9 +134,9 @@ test "automation filters, failed reads and stale readings" {
 test "the headline leads with a lost machine, and a past moment hides what is only known now" {
     let l = homelab.demo_lab("server-1", "mini", homelab.DEMO_NOW)
     assert said(l, 1320.0).contains("1 issue on server-1") && said(l, 1320.0).contains("load 2.8 2.4 2.2")
-    assert said(l, 420.0).contains("/ 75% full")
+    assert said(l, 420.0).contains("/var/lib/k3s") && said(l, 420.0).contains("118 GB")
     l.expanded[1] = true
-    assert !said(l, 420.0).contains("/ 75% full")
+    assert said(l, 420.0).contains("/var/lib/k3s") && said(l, 420.0).contains("Load avg over")
     l.scrub = .Some(6)
     assert !said(l, 1320.0).contains("load 2.8 2.4 2.2") && !said(l, 1320.0).contains("GB used")
     l.scrub = .None
@@ -284,10 +284,10 @@ test "Collector.Demo emits all 15 readings with default service-op params" {
     }
 }
 
-test "demo_lab renders all five tabs cleanly at desktop and narrow widths" {
+test "demo_lab renders all six tabs cleanly at desktop and narrow widths" {
     let l = homelab.demo_lab("server-1", "server-2", 1797977100)
     for w in [1320.0f32, 420.0] {
-        for tab in [homelab.Tab.Issues, homelab.Tab.Worktrees, homelab.Tab.Services, homelab.Tab.Activity, homelab.Tab.Automations] {
+        for tab in [homelab.Tab.Issues, homelab.Tab.Worktrees, homelab.Tab.Services, homelab.Tab.Activity, homelab.Tab.Automations, homelab.Tab.Mission] {
             l.tab = tab
             let sh = ui.Window.headless(ui.tokens.Theme.Dark)
             let scene = ui.Scene.new<homelab.Msg>(w, 860.0)
@@ -336,4 +336,100 @@ test "disabled automations, scan_every with long interval, history_keys and dete
     assert keys.len() == 3 && keys[0] == "local" && keys[1] == "ssh:server-1" && keys[2] == "ssh:server-2"
     let local_keys = homelab.Lab { local_name: "Renamed", host: "", second: "", every: 10, now: 0 }.history_keys()
     assert local_keys.len() == 3 && local_keys[0] == "local" && local_keys[1] == "" && local_keys[2] == ""
+}
+
+test "mission: fresh requests, activity age, missing data and recovery are independent" {
+    let l = homelab.demo_lab("server-1", "mini", homelab.DEMO_NOW)
+    l.tab = .Mission
+    let current = said(l, 1320.0)
+    assert current.contains("Needs you  ·  1") && current.contains("Asked 4m ago") && current.contains("PR #42")
+    assert current.contains("Running  ·  updated 30s ago") && current.contains("2h 13m") && current.contains("Quiet 19m")
+    assert current.contains("Done  11m ago") && current.contains("Failed  1h 30m ago")
+    assert current.contains("a71d8f2") && current.contains("Quota unavailable")
+    l.local_threads.ok_at = l.now - 36
+    l.take(.Build(.None), l.now)
+    let stale = said(l, 800.0)
+    assert stale.contains("No confirmed requests") && !stale.contains("Needs you") && stale.contains("T3 last read") && stale.contains("Last seen")
+    assert stale.contains("Verified playable build unavailable") && !stale.contains("a71d8f2")
+    for i in 2..7 { l.take(homelab.read_answer(i, output(false, "No route to host"), l.host, l.second), l.now) }
+    let down = said(l, 800.0)
+    assert down.contains("Offline") && down.contains("118 GB") && down.contains("Last reading") && !down.contains("updated 30s ago")
+    provide { homelab.Collector.Demo } {
+        let round = homelab.Collector.emit_round("server-1", "mini", l.now) ?? []
+        for r in move round { l.take(move r, l.now) }
+    }
+    let back = said(l, 800.0)
+    assert back.contains("Asked 4m ago") && !back.contains("Offline") && back.contains("updated 30s ago")
+    l.take(.LocalThreads(.Ok(homelab.parse_threads(r#"[{"title":"Long job","status":"waiting","at":"2026-12-22T12:00:00Z"}]"#)?)), l.now)
+    let legacy = said(l, 800.0)
+    assert legacy.contains("Waiting") && legacy.contains("Request status unavailable") && !legacy.contains("Needs you")
+    l.has_local_t3 = false
+    l.has_server_t3 = false
+    l.has_second_t3 = false
+    let off = said(l, 800.0)
+    assert off.contains("T3 disabled") && off.contains("Daily Blood release check") && off.contains("710 GB")
+    assert !off.contains("Long job") && !off.contains("Bake terrain tiles")
+}
+
+test "mission: playability requires explicit, dated evidence and a revision" {
+    provide { std.sys.SystemFs } {
+        let dir = std.test.TempDir.new_in("/tmp", "lab-playable")?
+        defer dir.close_quiet()
+        let file = dir.join("verified-playable.json")?
+        assert homelab.last_playable(file, 300) is .None
+        let record = r#"{"project":"Atlas","revision":"abc1234","verified_at":200,"playable":true}"#
+        std.sys.Fs.write_atomic(file, record)?
+        assert homelab.last_playable(file, 300) is .Some(b) && b.revision == "abc1234"
+        assert homelab.last_playable(file, 100) is .None
+        for bad in ["{", record.replace("true", "false"), record.replace("abc1234", "unknown")] {
+            std.sys.Fs.write_atomic(file, bad)?
+            assert homelab.last_playable(file, 300) is .None
+        }
+    }
+}
+
+test "mission: the read-only T3 query ties pending input to the latest run and falls back on older schemas" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.new_in("/tmp", "lab-threads")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/.t3/userdata")?
+        let db = "$root/.t3/userdata/statev2.sqlite"
+        let setup = std.sys.command("sqlite3")
+        setup.args = ["-init", "/dev/null", db.clone(), r#"
+            create table orchestration_v2_projection_threads(thread_id,project_id,title,deleted_at,archived_at,payload_json);
+            create table orchestration_v2_projection_runs(thread_id,run_id,ordinal,provider,status,requested_at,completed_at);
+            create table projection_projects(project_id,title);
+            create table orchestration_v2_projection_nodes(thread_id,node_id,run_id);
+            create table orchestration_v2_projection_runtime_requests(thread_id,node_id,kind,status,created_at,resolved_at,payload_json);
+            create table orchestration_v2_projection_turn_items(run_id,ordinal,updated_at,payload_json);
+            insert into projection_projects values(1,'Atlas');
+            insert into orchestration_v2_projection_threads values('a',1,'Bake tiles',null,null,'{"branch":"terrain","pullRequests":[{"number":38}]}'),('b',1,'Review mix',null,null,'{}'),('c',1,'Package',null,null,'{}');
+            insert into orchestration_v2_projection_runs values
+                ('a','old',1,'Codex','waiting','2026-12-22T18:00:00Z',null),
+                ('a','new',2,'Codex','running','2026-12-22T19:00:00Z',null),
+                ('b','current',1,'Claude','waiting','2026-12-22T20:00:00Z',null),
+                ('c','end',1,'Codex','completed','2026-12-22T19:00:00Z',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+            insert into orchestration_v2_projection_nodes values('a',1,'old'),('a',2,'new'),('b',3,'current');
+            insert into orchestration_v2_projection_runtime_requests values
+                ('a',1,'user_input','pending','2026-12-22T21:00:00Z',null,'DO_NOT_EXPORT'),
+                ('a',2,'user_input','resolved','2026-12-22T21:00:00Z','2026-12-22T21:00:10Z','DO_NOT_EXPORT'),
+                ('b',3,'user_input','pending','2026-12-22T22:01:00Z',null,'DO_NOT_EXPORT');
+            insert into orchestration_v2_projection_turn_items values('new',1,'2026-12-22T22:04:30Z','DO_NOT_EXPORT');
+        "#]
+        let _ = std.sys.Process.run(setup)?
+        let cmd = homelab.on_this_pc(homelab.threads_script())
+        cmd.env = .Some(["HOME=$root", "PATH=/usr/bin:/bin"])
+        let result = std.sys.Process.run(cmd)?
+        assert !result.stdout.contains("DO_NOT_EXPORT")
+        let data = homelab.parse_threads(result.stdout)?
+        assert data.requests_known && data.running.len() == 2 && data.finished.len() == 1
+        assert data.running[0].request == homelab.DEMO_NOW - 240 && data.running[1].request == 0
+        assert data.running[1].activity == homelab.DEMO_NOW - 30 && data.running[1].project == "Atlas"
+        assert data.running[1].branch == "terrain" && data.running[1].pr == 38
+        setup.args = ["-init", "/dev/null", db.clone(), "drop table orchestration_v2_projection_runtime_requests"]
+        let _ = std.sys.Process.run(setup)?
+        let legacy = homelab.parse_threads(std.sys.Process.run(cmd)?.stdout)?
+        assert !legacy.requests_known && legacy.running.len() == 2 && legacy.running[0].request == 0
+    }
 }

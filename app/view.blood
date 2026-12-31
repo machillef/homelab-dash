@@ -136,11 +136,15 @@ fn threads(p: Palette, t: Threads, live: bool, now: i64, mut v: ui.View<Msg>) {
 // ---- the board ----
 
 /// A big percentage over its two lines of detail. A picked moment replaces the number, not the detail.
-fn readout(mut v: ui.View<Msg>, p: Palette, key: str, w: f32, percent: Option<u64>, rgb: u32, small: bool, first: str, second: str) {
+fn readout(mut v: ui.View<Msg>, p: Palette, key: str, w: f32, percent: Option<u64>, rgb: u32, small: bool, first: str, second: str, prior: Option<u64>) {
     v.col(key, ui.Box { w: .Fixed(w), gap: GAP_XS }) { mut v =>
         v.text("n", if percent is .Some(n) { "$n%" } else { "–" }, type_style(mut v, if small { T_READOUT_SMALL } else { T_READOUT }, FACE_NUM, rgb))
         v.text("first", first, number(mut v, p.muted))
         if second != "" { v.text("second", second, number(mut v, p.muted)) }
+        if prior is .Some(old) && percent is .Some(n) {
+            let diff = n.to_i64() - old.to_i64()
+            v.text("change", "${if diff > 0 { "+" } else { "" }}$diff pp / 5m", number(mut v, if diff.abs() >= 10 { rgb } else { p.muted }))
+        }
     }
 }
 
@@ -168,17 +172,15 @@ fn storage(mut v: ui.View<Msg>, p: Palette, m: Machine, live: bool) {
     if small != "" { v.text_box("minor", small, .Fill, .Fixed(STORE_ROW), number(mut v, p.muted)) }
 }
 
-/// The disk nearest to full, for a lane whose storage is folded away.
-fn fullest(mut v: ui.View<Msg>, p: Palette, m: Machine, live: bool) {
+/// The most constrained data disk, also including small partitions under pressure.
+fn fullest(m: Machine) -> Option<u64> {
     let at: Option<u64> = .None
     for i in 0..m.disks.len() {
         if m.disks[i].minor() { continue }
         if at is .Some(k) && m.disks[k].percent() >= m.disks[i].percent() { continue }
         at = .Some(i)
     }
-    let .Some(k) = at else { return }
-    let d = m.disks[k]
-    v.text("fullest", "${ui.tokens.fit(d.name(), MOUNT_CHARS, .Middle)} ${d.percent()}% full", number(mut v, hue(p, live, if d.level() is .Good { p.muted } else { level_ink(p, d.level()) })))
+    at
 }
 
 /// A quiet link: hovering changes its ink only, so its text stays on the column's edge.
@@ -265,12 +267,12 @@ fn lane(mut v: ui.View<Msg>, l: Lab, f: Feed<Machine>, name: str, i: u64, a: Lan
                 v.row("state", ui.Box { gap: GAP_S, align: .Center }) { mut v =>
                     v.text("words", words, type_style(mut v, T_SMALL, FACE_STRONG, rgb))
                     if f.data is .Some(m) { note(mut v, p, "up", "up ${span(m.uptime_s.to_i64())}") }
-                    if !a.wide && !open && f.data is .Some(m) { fullest(mut v, p, m, live) }
                 }
                 if a.wide {
                     v.button_box("trees", "${worktrees_line(l, i)}  ›", .Hug, .Fixed(HIT_MIN), link_style(mut v, p), .Select(.Worktrees))
                 } else if f.data is .Some(m) {
                     v.row("readings", ui.Box { gap: GAP_M }) { mut v => readings(mut v, l, m, i, live, past, picked, a) }
+                    storage(mut v, p, m, live)
                 }
             }
             if a.wide && f.data is .Some(m) {
@@ -283,7 +285,6 @@ fn lane(mut v: ui.View<Msg>, l: Lab, f: Feed<Machine>, name: str, i: u64, a: Lan
             let appear = v.style(ui.Style { fade_enter: true, transition: .Curve(APPEAR) })
             v.col("more", ui.Box { gap: GAP_S, style: appear }) { mut v =>
                 row(mut v, p, live, "load", if m.load_level() is .Good { .Fine } else { level_shape(m.load_level()) }, level_ink(p, m.load_level()), "Load avg over 1, 5 and 15 min", loads(m), p.text)
-                storage(mut v, p, m, live)
                 v.button_box("trees", "${worktrees_line(l, i)}  ›", .Hug, .Fixed(HIT_MIN), page_link(mut v, p), .Select(.Worktrees))
             }
         }
@@ -305,8 +306,9 @@ priv fn readings(mut v: ui.View<Msg>, l: Lab, m: Machine, i: u64, live: bool, pa
     let ram: Option<u64> = if past { if picked is .Some(s) { .Some(s.ram) } else { .None } } else { .Some(percent_of(m.mem_used(), m.mem_total)) }
     let cpu_rgb = hue(p, live, if m.load_level() is .Good || past { p.cpu } else { level_ink(p, m.load_level()) })
     let ram_rgb = hue(p, live, if m.mem_level() is .Good || past { p.ram } else { level_ink(p, m.mem_level()) })
-    readout(mut v, p, "cpu", if a.wide { COL_CPU } else { COL_READOUT }, cpu, cpu_rgb, !a.wide, "${m.cores} cores", if a.wide && !past { "load ${loads(m)}" } else { "" })
-    readout(mut v, p, "ram", if a.wide { COL_RAM } else { COL_READOUT }, ram, ram_rgb, !a.wide, "of ${size(m.mem_total)}", if a.wide && !past { "${size(m.mem_used())} used" } else { "" })
+    let before: Option<Sample> = if a.wide && live && !past && l.every <= 60 { l.history[i].near(machine_feed(l, i).ok_at - 300, l.every) } else { .None }
+    readout(mut v, p, "cpu", if a.wide { COL_CPU } else { COL_READOUT }, cpu, cpu_rgb, !a.wide, "${m.cores} cores", if a.wide && !past { "load ${loads(m)}" } else { "" }, if before is .Some(s) { .Some(s.cpu) } else { .None })
+    readout(mut v, p, "ram", if a.wide { COL_RAM } else { COL_READOUT }, ram, ram_rgb, !a.wide, "of ${size(m.mem_total)}", if a.wide && !past { "${size(m.mem_used())} used" } else { "" }, if before is .Some(s) { .Some(s.ram) } else { .None })
     lane_plot(mut v, l, i, live, a, if a.wide { PLOT_H } else { PLOT_H_SMALL })
 }
 
@@ -420,7 +422,7 @@ fn details(l: Lab, name: str, i: u64, mut v: ui.View<Msg>) {
             }
             if i == 1 && l.has_hermes { section(mut v, l, "hermes", "Hermes", l.hermes) { d, live, mut v => hermes(p, d, live, now, mut v) } }
         }
-        .Issues | .Automations => ()
+        .Issues | .Automations | .Mission => ()
     }
 }
 
@@ -491,24 +493,30 @@ fn top(mut v: ui.View<Msg>, l: Lab, issues: Vec<Issue>, small: bool) {
     }
 }
 
-fn tabs(mut v: ui.View<Msg>, l: Lab, small: bool) {
+priv fn tabs(mut v: ui.View<Msg>, l: Lab, width: f32) {
     let p = l.palette
-    let all = [Tab.Issues, Tab.Worktrees, Tab.Services, Tab.Activity, Tab.Automations]
-    let labels = ["Issues", "Worktrees", "Services", "Activity", if small { "Jobs" } else { "Automations" }]
-    v.row("tabs", ui.Box { gap: if small { GAP_L } else { GAP_XL }, style: v.style(ui.Style { animate: true, transition: .Curve(PANE) }) }) { mut v =>
-        for i in 0..all.len() {
+    let small = width < SMALL_BELOW
+    let wrap = width < TABS_WRAP
+    let all = [Tab.Issues, Tab.Worktrees, Tab.Services, Tab.Activity, Tab.Automations, Tab.Mission]
+    let labels = ["Issues", "Worktrees", "Services", "Activity", if small { "Jobs" } else { "Automations" }, if small { "Mission" } else { "Mission Control" }]
+    for line in 0..(if wrap { 2u64 } else { 1u64 }) {
+        let strip = v.open_row(if line == 0 { "tabs" } else { "more-tabs" }, ui.Box { gap: if small { GAP_M } else { GAP_XL } })
+        for i in line * 3..(if wrap { line * 3 + 3 } else { all.len() }) {
             let active = l.tab == all[i]
             v.col(labels[i], ui.Box { w: .Hug }) { mut v =>
+                let n = if all[i] is .Mission { pending_count(l) } else { 0u64 }
                 let s = v.style(ui.Style {
                     bg: .Some(ink(p.page)), hover_bg: .Some(ink(p.page)), pressed_bg: .Some(ink(p.page))
-                    color: .Some(ink(if active { p.text } else { p.muted })), hover_color: .Some(ink(p.text)), pressed_color: .Some(ink(p.text))
+                    color: .Some(ink(if n > 0 { p.warn } else if active { p.text } else { p.muted })), hover_color: .Some(ink(p.text)), pressed_color: .Some(ink(p.text))
                     pad: ui.Insets.zero(), font: ui.Font.sized(T_BODY, FACE_STRONG)
                 })
-                v.button_box("open", labels[i], .Hug, .Fixed(HIT_MIN), s, .Select(all[i]))
+                let label = if n == 0 { labels[i].clone() } else if small { "Mission !" } else { "Mission Control  ·  $n" }
+                v.button_box("open", label, .Hug, .Fixed(HIT_MIN), s, .Select(all[i]))
                 v.rect("line", ui.Box { h: .Fixed(UNDERLINE), style: v.style(ui.Style { bg: .Some(ink(if active { p.text } else { p.page })) }) })
             }
             v.key(.Char { ch: 49 + i.to_u32() }, ui.Mods {}, .Select(all[i]))
         }
+        v.end(move strip)
     }
     v.key(.Left, ui.Mods {}, .ScrubBy(1))
     v.key(.Right, ui.Mods {}, .ScrubBy(-1))
@@ -528,7 +536,7 @@ pub fn draw(l: Lab, mut v: ui.View<Msg>) {
     // The verdict and the tabs stay put: only what is under them scrolls and changes.
     v.col("head", ui.Box { gap: GAP_M, style: v.style(ui.Style { pad: ui.Insets { left: edge, right: edge, top: GAP_XL } }) }) { mut v =>
         top(mut v, l, issues, small)
-        tabs(mut v, l, small)
+        tabs(mut v, l, width)
     }
     rule(mut v, p, "shelf")
     // Each tab scrolls on its own, so a long list never moves the next tab's start.
@@ -537,6 +545,7 @@ pub fn draw(l: Lab, mut v: ui.View<Msg>) {
         // A tab's content is a new subtree, so it is simply there on the next frame.
         v.col_at("stage", tab_ix(l.tab), ui.Box { gap: GAP_L, style: v.style(ui.Style { animate: true, transition: .Curve(PANE) }) }) { mut v =>
             match l.tab {
+                .Mission => mission(mut v, l, width)
                 .Automations => automations(mut v, l, width)
                 .Issues => alerts(mut v, l, issues, small)
                 _ => {
@@ -563,8 +572,8 @@ pub fn draw(l: Lab, mut v: ui.View<Msg>) {
     v.end(move root)
 }
 
-const PAGES: [str; 5] = ["page", "worktrees-page", "services-page", "activity-page", "automations-page"]
-fn tab_ix(t: Tab) -> u64 { match t { .Issues => 0, .Worktrees => 1, .Services => 2, .Activity => 3, .Automations => 4 } }
+const PAGES: [str; 6] = ["page", "worktrees-page", "services-page", "activity-page", "automations-page", "mission-page"]
+fn tab_ix(t: Tab) -> u64 { match t { .Issues => 0, .Worktrees => 1, .Services => 2, .Activity => 3, .Automations => 4, .Mission => 5 } }
 
 /// Rows of choices that wrap by their real width.
 fn filters(mut v: ui.View<Msg>, p: Palette, machine: bool, all: Vec<str>, shown: Vec<u64>, selected: u64, w: f32) {

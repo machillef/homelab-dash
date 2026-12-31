@@ -2,7 +2,7 @@
 namespace homelab.ui_gates_tests
 
 const WIDTHS: [f32; 6] = [360.0, 420.0, 800.0, 1159.0, 1160.0, 1320.0]
-const TABS: [homelab.Tab; 5] = [.Issues, .Worktrees, .Services, .Activity, .Automations]
+const TABS: [homelab.Tab; 6] = [.Issues, .Worktrees, .Services, .Activity, .Automations, .Mission]
 
 fn demo() -> homelab.Lab { homelab.demo_lab("server-1", "server-2", homelab.DEMO_NOW) }
 
@@ -153,12 +153,12 @@ test "hover and choosing any tab move neither the verdict nor a tab, scrolled or
     let head = ui.key("root").child("head")
     for w in [420.0f32, 800.0, 1320.0] {
         let r = homelab.Rig.new(demo(), w, 860.0)
-        let names = ["Issues", "Worktrees", "Services", "Activity", if w < homelab.SMALL_BELOW { "Jobs" } else { "Automations" }]
+        let names = ["Issues", "Worktrees", "Services", "Activity", if w < homelab.SMALL_BELOW { "Jobs" } else { "Automations" }, if w < homelab.SMALL_BELOW { "Mission" } else { "Mission Control" }]
         let tabs: Vec<ui.Id> = [head.child("top"), head.child("tabs")]
         for n in names { tabs.push(head.child("tabs").child(n).child("open")) }
         let before = ui.snapshot_rects(r.scene, tabs)
-        assert before.len() == 7
-        for i in [4u64, 2, 0, 1, 3, 4, 0] {
+        assert before.len() == 8
+        for i in [4u64, 2, 0, 1, 3, 5, 4, 0] {
             let .Some(box) = r.scene.rect_of(tabs[i + 2]) else { assert false; return }
             r.scene.input_with(mut r.lab, ui.Input.Move { x: box.x + 5.0, y: box.y + 5.0 }, homelab.draw, homelab.on_msg)
             r.send(.Select(TABS[i]))
@@ -301,4 +301,47 @@ test "views name roles, never colors, sizes or faces" {
             }
         }
     }
+}
+
+test "mission: real key and pointer routing keep all three hosts visible at a glance" {
+    for w in [800.0f32, 1320.0] {
+        let r = homelab.Rig.new(demo(), w, 860.0)
+        assert r.lab.tab is .Issues && r.run("376 GB") is .Some(_) && r.run("/var/lib/k3s") is .Some(_)
+        for tab in [1u32, 2, 3, 4, 5, 6] {
+            r.scene.input_with(mut r.lab, .Key { key: .Char { ch: 48 + tab } }, homelab.draw, homelab.on_msg)
+            let _ = r.frame()
+            assert r.lab.tab == TABS[tab.to_u64() - 1]
+        }
+        assert r.run("Needs you") is .Some(_) && r.run("Bake terrain") is .Some(_)
+        assert r.run("Refresh search") is .Some(pos) && pos.1 < 600.0
+        for name in ["Issues", "Mission Control", "Issues"] {
+            let id = ui.key("root").child("head").child("tabs").child(name).child("open")
+            let .Some(box) = r.scene.rect_of(id) else { assert false; return }
+            let (x, y) = (box.x + box.w / 2.0, box.y + box.h / 2.0)
+            r.scene.input_with(mut r.lab, .Move { x, y }, homelab.draw, homelab.on_msg)
+            r.scene.input_with(mut r.lab, .Down { x, y }, homelab.draw, homelab.on_msg)
+            r.scene.input_with(mut r.lab, .Up { x, y }, homelab.draw, homelab.on_msg)
+            let _ = r.frame()
+            if name == "Issues" {
+                assert r.lab.tab is .Issues && r.run("376 GB") is .Some(_) && r.run("28%") is .Some(_) && r.run("36%") is .Some(_)
+            } else {
+                assert r.lab.tab is .Mission && r.run("Quiet 19m") is .Some(_)
+            }
+        }
+    }
+}
+
+test "mission: reduced motion shows pressure on the first frame and stays idle" {
+    let r = homelab.Rig.new(demo(), 1320.0, 860.0)
+    r.scene.prefer(.Reduced)
+    r.send(.Select(.Mission))
+    r.settle()
+    assert r.free_disk() > 25.0
+    homelab.next_round(mut r, 430)
+    let _ = r.frame()
+    assert r.run("30.0 GB") is .Some(_) && r.free_disk() > 6.4 && r.free_disk() < 6.6
+    r.settle()
+    let before = std.perf.heap_allocs()
+    for _ in 0..60 { assert r.frame() is ui.engine.FrameKind.Idle && !r.scene.wants_frame_now() }
+    assert std.perf.heap_allocs() == before
 }

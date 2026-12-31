@@ -9,6 +9,17 @@ pub const EVERY_S: i64 = 10
 const GROVE: str = "sleep 1 && exec nice -n 10 ~/.local/bin/grove --json"
 pub const GROVE_S: i64 = 60
 
+/// An optional local playtest receipt. Never execute a path or infer playability
+/// from a successful run, a PR, or a binary's modification time.
+fn last_playable(path: str, now: i64) -> Option<Playable> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) ?? return .None
+    let b = std.json.decode_bytes<Playable>(bytes.view_of()) ?? return .None
+    if !b.playable || b.verified_at <= 0 || b.verified_at > now || b.project.trim() == "" || b.project.len() > 80 { return .None }
+    if b.revision.len() < 7 || b.revision.len() > 64 { return .None }
+    for ch in std.bytes.of_str(b.revision) { if !std.text.is_ascii_hexdigit(ch) { return .None } }
+    .Some(move b)
+}
+
 const SHOW: str = "--timestamp=unix -p Id,LoadState,ActiveState,SubState,ActiveEnterTimestamp"
 
 fn k3s_script() -> str {
@@ -23,9 +34,21 @@ fn services_script(system: str, user: str) -> str {
     "systemctl show $SHOW $system && echo $CUT && systemctl --user show $SHOW $user && echo $CUT && systemctl list-units --failed --plain --no-legend && systemctl --user list-units --failed --plain --no-legend"
 }
 
-/// The last run of every thread that is neither settled, archived nor deleted.
+/// Only the latest run per thread. The indexed request lookup must match the run,
+/// even if an earlier turn of this thread still has an unresolved question.
 fn threads_script() -> str {
-    "sqlite3 -readonly -json ~/.t3/userdata/statev2.sqlite \"select t.title, r.status, coalesce(r.completed_at, r.requested_at) as at from orchestration_v2_projection_runs r join orchestration_v2_projection_threads t using(thread_id) where r.status in ('queued','preparing','starting','running','waiting','failed') and t.deleted_at is null and t.archived_at is null and json_extract(t.payload_json,'\\$.settledAt') is null and r.ordinal = (select max(ordinal) from orchestration_v2_projection_runs x where x.thread_id = r.thread_id) order by at desc\""
+    let db = "sqlite3 -init /dev/null -readonly -json ~/.t3/userdata/statev2.sqlite"
+    let source = "from orchestration_v2_projection_threads t join orchestration_v2_projection_runs r using(thread_id)"
+    let latest = "t.deleted_at is null and t.archived_at is null and r.ordinal = (select max(ordinal) from orchestration_v2_projection_runs x where x.thread_id = t.thread_id)"
+    let active = "r.status in ('queued','preparing','starting','running','waiting','failed') and json_extract(t.payload_json,'\\$.settledAt') is null"
+    let base = "select t.title, r.status, coalesce(r.completed_at,r.requested_at) as at"
+    let request = "(select min(q.created_at) from orchestration_v2_projection_runtime_requests q join orchestration_v2_projection_nodes n using(thread_id,node_id) where q.thread_id=t.thread_id and n.run_id=r.run_id and q.status='pending' and q.resolved_at is null and q.kind in ('user_input','approval'))"
+    let activity = "(select i.updated_at from orchestration_v2_projection_turn_items i where i.run_id=r.run_id order by i.ordinal desc limit 1)"
+    let meta = "r.provider as agent, p.title as project, json_extract(t.payload_json,'\\$.branch') as branch, json_extract(t.payload_json,'\\$.pullRequests[0].number') as pr"
+    let recent = "r.status='completed' and r.completed_at >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 day')"
+    // A marker distinguishes an empty inbox from a schema without request support.
+    let query = "$base, $meta, $request as request, $activity as activity $source left join projection_projects p using(project_id) where $latest and (($active) or ($recent)) union all select '', 'coverage', '', null,null,null,null,null,null order by at desc"
+    "$db \"$query\" || $db \"$base $source where $latest and $active order by at desc\""
 }
 
 fn machine_script() -> str {
@@ -360,10 +383,11 @@ fn demo_readings(host: str, second: str, now: i64) -> Vec<Reading> {
         .Local(.Ok(move local_m))
         .LocalThreads(.Ok(Threads {
             running: [
-                Thread { title: "homelab-dash: Switchblade architecture", status: "running", at: now - 420 }
-                Thread { title: "blood-audio: synth preset QA", status: "waiting", at: now - 1350 }
+                Thread { title: "Compare frame captures", agent: "Codex", project: "Atlas", branch: "fix/lighting", status: "running", at: now - 420, activity: now - 20 }
+                Thread { title: "Choose the audio preset", agent: "Claude", project: "Orbit", branch: "audio/mix", pr: 42, status: "waiting", at: now - 1350, request: now - 240 }
             ]
-            failed: []
+            failed: [], requests_known: true
+            finished: [Thread { title: "Verify the Linux build", agent: "Codex", project: "Atlas", branch: "main", status: "completed", at: now - 660 }]
         }))
         .Server(.Ok(move server_m))
         .Services(.Ok(Services {
@@ -384,7 +408,8 @@ fn demo_readings(host: str, second: str, now: i64) -> Vec<Reading> {
             pods: 25, sick: []
         }))
         .ServerThreads(.Ok(Threads {
-            running: [Thread { title: "Blood release check (every 6h)", status: "running", at: now - 180 }]
+            requests_known: true
+            running: [Thread { title: "Bake terrain tiles", agent: "Codex", project: "Atlas", branch: "world/terrain", pr: 38, status: "running", at: now - 7980, activity: now - 30 }]
             failed: [Thread { title: "Nightly backup verify", status: "failed", at: now - 5400 }]
         }))
         .Second(.Ok(move second_m))
@@ -392,7 +417,11 @@ fn demo_readings(host: str, second: str, now: i64) -> Vec<Reading> {
             units: [demo_unit("ssh", "running", now - 691000), demo_unit("cron", "running", now - 691000), demo_unit("t3code", "running", now - 172000), demo_unit("backup.timer", "waiting", now - 172000), demo_unit("sync.timer", "waiting", now - 172000)]
             failed: []
         }))
-        .SecondThreads(.Ok(Threads { running: [], failed: [] }))
+        .SecondThreads(.Ok(Threads {
+            running: [Thread { title: "Refresh search index", agent: "Codex", project: "Lumen", status: "running", at: now - 2100, activity: now - 1140 }]
+            failed: [], requests_known: true
+            finished: [Thread { title: "Rebuild asset catalog", agent: "Claude", project: "Lumen", branch: "assets/catalog", status: "completed", at: now - 1620 }]
+        }))
         .LocalServices(.Ok(Services {
             units: [demo_unit("systemd-journald", "running", now - 148200), demo_unit("ssh", "running", now - 148000), demo_unit("backup.timer", "waiting", now - 148000), demo_unit("sync.timer", "waiting", now - 148000)]
             failed: []
@@ -427,6 +456,7 @@ fn demo_cpu(machine: u64, i: u64) -> u64 {
 
 pub fn demo_lab(host: str, second: str, now: i64, zone: i64 = 0) -> Lab {
     let lab = Lab { local_name: "Workstation", host: host.clone(), second: second.clone(), every: EVERY_S, now, zone }
+    lab.build = .Some(Playable { project: "Atlas", revision: "a71d8f2", verified_at: now - 2520, playable: true })
     for i in 0..60 {
         let at = now - 2 - (60 - i).to_i64() * EVERY_S
         for j in 0..3 { lab.history[j].samples.push(Sample { at, cpu: demo_cpu(j, i), ram: [35u64, 64, 32][j] + (i + j * 5) / 20 % 3 }) }

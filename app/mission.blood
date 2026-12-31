@@ -1,0 +1,214 @@
+/// Mission Control is a projection of the same readings as Issues and Activity.
+namespace homelab
+
+priv fn machine_feed(l: Lab, i: u64) -> view Feed<Machine> from { l } {
+    match i { 0 => l.local, 1 => l.server, _ => l.second_machine }
+}
+
+priv fn agent_feed(l: Lab, i: u64) -> view Feed<Threads> from { l } {
+    match i { 0 => l.local_threads, 1 => l.server_threads, _ => l.second_threads }
+}
+
+priv fn tracked(l: Lab, i: u64) -> bool {
+    match i { 0 => l.has_local_t3, 1 => l.host != "" && l.has_server_t3, _ => l.second != "" && l.has_second_t3 }
+}
+
+priv fn confirmed(t: Thread, now: i64) -> bool { t.request > 0 && t.request >= t.at && t.request <= now }
+
+fn pending_count(l: Lab) -> u64 {
+    let count = 0u64
+    for i in 0..3 {
+        if !tracked(l, i) { continue }
+        let f = agent_feed(l, i)
+        if f.phase(l.now, l.every) is .Live && f.data is .Some(d) {
+            for t in d.running { if confirmed(t, l.now) { count += 1 } }
+        }
+    }
+    count
+}
+
+priv fn context(t: Thread) -> str {
+    let label = t.agent.clone()
+    if t.project != "" { label.push(" · ${t.project}") }
+    if t.branch != "" { label.push(" / ${t.branch}") }
+    if t.pr > 0 { label.push(" · PR #${t.pr}") }
+    label
+}
+
+priv fn decisions(mut v: ui.View<Msg>, l: Lab, names: Vec<str>, compact: bool) {
+    let p = l.palette
+    let n = pending_count(l)
+    let tone = if n > 0 { p.warn } else { p.muted }
+    let surface = v.lookup_style(panel(mut v, p))
+    v.col("inbox", ui.Box { gap: GAP_M, style: v.style(ui.Style { border: .Some(ink(if n > 0 { tone } else { p.line })), ..surface }) }) { mut v =>
+        v.row("label", ui.Box { gap: GAP_S, align: .Center }) { mut v =>
+            mark(mut v, "signal", if n > 0 { .Warning } else { .Unknown }, tone)
+            v.text_box("title", if n > 0 { "Needs you  ·  $n" } else { "No confirmed requests" }, .Fill, .Hug, type_style(mut v, T_NAME, FACE_STRONG, tone))
+            if !compact && n > 0 { v.text("key", "Pending input", number_beside(mut v, p.muted)) }
+        }
+        for i in 0..3 {
+            if !tracked(l, i) { continue }
+            let f = agent_feed(l, i)
+            if !(f.phase(l.now, l.every) is .Live) { continue }
+            let .Some(d) = f.data else { continue }
+            for j in 0..d.running.len() {
+                let t = d.running[j]
+                if !confirmed(t, l.now) { continue }
+                v.col_at("request-$i", j, ui.Box { gap: GAP_XS }) { mut v =>
+                    v.row("what", ui.Box { gap: GAP_S }) { mut v =>
+                        v.text_box("title", t.title, .Fill, .Hug, strong(mut v, p.text))
+                        v.text("age", "Asked ${span(l.now - t.request)} ago", number(mut v, tone))
+                    }
+                    note(mut v, p, "where", "${names[i]}  ·  ${context(t)}")
+                }
+            }
+        }
+    }
+}
+
+/// Free share. The numeric value changes immediately, the segmented rail follows.
+priv fn gauge(mut v: ui.View<Msg>, p: Palette, key: str, label: str, value: str, free: f32, rgb: u32) {
+    v.row(key, ui.Box { gap: GAP_S, min_h: STORE_ROW, align: .Center }) { mut v =>
+        v.text_box("label", label, .Fill, .Hug, quiet_text(mut v, p))
+        let share = v.spring("free", free, DATA)
+        v.canvas_static("meter", ui.Size { w: GAUGE_W, h: GAUGE_H }) { mut c =>
+            for j in 0..10 {
+                let x = (j.to_f32() + 0.5) * GAUGE_W / 10.0
+                let h = std.num.clamp(share * 10.0 - j.to_f32(), 0.0f32, 1.0f32) * GAUGE_H
+                let pen = ui.canvas.StrokeStyle { ink: ink(p.track), width: GAP_XS }
+                stroke(mut c, pen, x, 0.0, x, GAUGE_H)
+                if h > 0.0 { stroke(mut c, ui.canvas.StrokeStyle { ink: ink(rgb), ..pen }, x, GAUGE_H - h, x, GAUGE_H) }
+            }
+        }
+        v.text_box("value", value, .Fixed(COL_FREE), .Hug, number_right(mut v, rgb))
+    }
+}
+
+priv fn capacity(mut v: ui.View<Msg>, l: Lab, i: u64, name: str) {
+    let p = l.palette
+    let f = machine_feed(l, i)
+    let phase = f.phase(l.now, l.every)
+    let live = phase is .Live
+    let (state, tone) = match phase {
+        .Live => ("Online", p.good)
+        .Waiting => ("Checking", p.muted)
+        .Late => ("Old reading", p.warn)
+        .Down => (if (i == 1 && l.lost()) || (i == 2 && l.second_lost()) { "Offline" } else { "No answer" }, p.bad)
+    }
+    v.row("head", ui.Box { align: .Center, gap: GAP_S }) { mut v =>
+        v.text_box("host", name, .Fill, .Hug, type_style(mut v, T_NAME, FACE_STRONG, p.text))
+        v.text("status", state, number_beside(mut v, tone))
+    }
+    let .Some(m) = f.data else { note(mut v, p, "none", "Headroom unknown"); return }
+    if !live { note(mut v, p, "old", "Last reading ${l.clock(f.ok_at)}  ·  ${span(l.now - f.ok_at)} ago") }
+    v.col("free", ui.Box { gap: GAP_XS }) { mut v =>
+        if m.usage is .Some(cpu) {
+            gauge(mut v, p, "cpu", "CPU idle", "${100 - cpu}%", ratio(100 - cpu, 100), hue(p, live, if m.load_level() is .Good { p.cpu } else { level_ink(p, m.load_level()) }))
+        } else { note(mut v, p, "cpu", "CPU unknown") }
+        gauge(mut v, p, "ram", "RAM free", size(m.mem_free), ratio(m.mem_free, m.mem_total), hue(p, live, if m.mem_level() is .Good { p.ram } else { level_ink(p, m.mem_level()) }))
+        if fullest(m) is .Some(k) {
+            let d = m.disks[k]
+            gauge(mut v, p, "disk", "Free on ${ui.tokens.fit(d.name(), MOUNT_CHARS, .Middle)}", size(d.free), ratio(d.free, d.free + d.used), hue(p, live, if d.level() is .Good { p.store } else { level_ink(p, d.level()) }))
+        } else { note(mut v, p, "disk", "Data disk unknown") }
+    }
+}
+
+priv fn active_run(mut v: ui.View<Msg>, l: Lab, t: Thread, live: bool) {
+    let p = l.palette
+    let age = span(l.now - t.at)
+    let seen = t.activity >= t.at && t.activity <= l.now && t.activity > 0
+    let quiet = seen && l.now - t.activity >= 900
+    let (status, tone) = if !live { ("Last seen", p.muted) }
+        else if confirmed(t, l.now) { ("Needs you", p.warn) }
+        else if t.status == "waiting" { ("Waiting", p.muted) }
+        else if t.status != "running" { (t.status.clone(), p.muted) }
+        else if quiet { ("Quiet ${span(l.now - t.activity)}", p.warn) }
+        else if seen { ("Running  ·  updated ${span(l.now - t.activity)} ago", p.cpu) }
+        else { ("Running", p.cpu) }
+    let timing = if !live { t.status.clone() } else if t.at > 0 { age } else { "–" }
+    v.row("state", ui.Box { gap: GAP_S }) { mut v =>
+        v.text_box("label", status, .Fill, .Hug, type_style(mut v, T_SMALL, FACE_STRONG, tone))
+        v.text("age", timing, number(mut v, p.muted))
+    }
+    v.text_box("run", t.title, .Fill, .Hug, strong(mut v, hue(p, live, p.text)))
+    note(mut v, p, "meta", context(t))
+}
+
+priv fn host_card(mut v: ui.View<Msg>, l: Lab, i: u64, name: str) {
+    let p = l.palette
+    v.col_at("host", i, ui.Box { gap: GAP_M }) { mut v =>
+        capacity(mut v, l, i, name)
+        rule(mut v, p, "line")
+        let f = agent_feed(l, i)
+        let live = f.phase(l.now, l.every) is .Live
+        if tracked(l, i) {
+            if !live { note(mut v, p, "source", if f.ok_at > 0 { "T3 last read ${l.clock(f.ok_at)}" } else { "No T3 reading" }) }
+            if f.data is .Some(d) {
+                if live && !d.requests_known { note(mut v, p, "legacy", "Request status unavailable") }
+                if live && d.running.len() == 0 { note(mut v, p, "idle", "No active T3 runs") }
+                for j in 0..d.running.len() {
+                    v.col_at("run", j, ui.Box { gap: GAP_XS }) { mut v => active_run(mut v, l, d.running[j], live) }
+                }
+            }
+        } else { note(mut v, p, "off", "T3 disabled") }
+        if i == 1 && l.has_hermes {
+            let fresh = l.hermes.phase(l.now, l.every) is .Live
+            if !fresh { note(mut v, p, "hermes", if l.hermes.ok_at > 0 { "Hermes last read ${l.clock(l.hermes.ok_at)}" } else { "No Hermes reading" }) }
+            if l.hermes.data is .Some(h) {
+                if fresh && h.tasks.len() == 0 { note(mut v, p, "idle-h", "No running Hermes tasks") }
+                for j in 0..h.tasks.len() {
+                    let task = h.tasks[j]
+                    let t = Thread { title: task.title.clone(), agent: if task.assignee is .Some(a) && a != "hermes" { "Hermes  ·  $a" } else { "Hermes" }, at: task.started_at ?? 0, status: "running" }
+                    v.col_at("task", j, ui.Box { gap: GAP_XS }) { mut v => active_run(mut v, l, t, fresh && h.gateway.up()) }
+                }
+            }
+        }
+    }
+}
+
+priv struct ResultRow { host: u64, run: Thread, live: bool }
+
+fn mission(mut v: ui.View<Msg>, l: Lab, width: f32) {
+    let (p, names) = (l.palette, l.names())
+    decisions(mut v, l, names, width < SMALL_BELOW)
+    let recent: Vec<ResultRow> = []
+    let box = ui.Box { gap: GAP_XL, style: panel(mut v, p) }
+    let cards = if width >= HOSTS_FROM { v.open_row("hosts", box) } else { v.open_col("hosts", box) }
+    for i in 0..3 {
+        if (i == 1 && l.host == "") || (i == 2 && l.second == "") { continue }
+        host_card(mut v, l, i, names[i])
+        if !tracked(l, i) { continue }
+        let f = agent_feed(l, i)
+        let live = f.phase(l.now, l.every) is .Live
+        if f.data is .Some(d) {
+            for t in d.finished { if t.at <= l.now && t.at >= l.now - 86400 { recent.push(ResultRow { host: i, run: t.clone(), live }) } }
+            for t in d.failed { if t.at <= l.now && t.at >= l.now - 86400 { recent.push(ResultRow { host: i, run: t.clone(), live }) } }
+        }
+    }
+    v.end(move cards)
+    recent.sort_by { a, b => b.run.at.cmp(a.run.at) }
+    v.col("recent", ui.Box { gap: GAP_M, style: panel(mut v, p) }) { mut v =>
+        v.text("title", "Finished  ·  Last 24h", type_style(mut v, T_NAME, FACE_STRONG, p.text))
+        if recent.len() == 0 { note(mut v, p, "empty", "No reported results") }
+        for j in 0..std.num.min(6u64, recent.len()) {
+            let r = recent[j]
+            let t = r.run
+            let failed = t.status == "failed"
+            rule(mut v, p, "rule-$j")
+            v.col_at("result", j, ui.Box { gap: GAP_XS }) { mut v =>
+                let state = if failed { "Failed" } else { "Done" }
+                row(mut v, p, r.live, "result", if failed { .Failure } else { .Fine }, if failed { p.bad } else { p.good }, "${names[r.host]}   /   ${t.title}", "$state  ${span(l.now - t.at)} ago", if failed { p.bad } else { p.good })
+                v.col("indent", ui.Box { pad: ui.Insets { left: MARK + GAP_S } }) { mut v =>
+                    note(mut v, p, "meta", "${if r.live { "" } else { "Old reading  ·  " }}${context(t)}")
+                }
+            }
+        }
+    }
+    v.row("evidence", ui.Box { gap: GAP_M }) { mut v =>
+        let build = if l.build is .Some(b) {
+            "Last verified playable  ·  ${b.project}  /  ${b.revision}  ·  ${span(l.now - b.verified_at)} ago"
+        } else { "Verified playable build unavailable" }
+        note(mut v, p, "build", build)
+        v.text("quota", "Quota unavailable", quiet_text(mut v, p))
+    }
+}

@@ -67,6 +67,6 @@ pub fn landmarks() -> Vec<(str, ui.Id)> {
     let out: Vec<(str, ui.Id)> = [("top", head.child("top")), ("board", board), ("columns", board.child("columns"))]
     for i in 0..3 { out.push(("lane $i", board.child("lane").index(i))) }
     out.push(("tabs", head.child("tabs")))
-    for t in ["Issues", "Worktrees", "Services", "Activity", "Automations", "Jobs"] { out.push(("tab $t", head.child("tabs").child(t).child("open"))) }
+    for t in ["Issues", "Worktrees", "Services", "Activity", "Automations", "Jobs", "Mission Control", "Mission"] { out.push(("tab $t", head.child("tabs").child(t).child("open"))) }
     out
 }

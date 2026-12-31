@@ -32,6 +32,7 @@ fn parse_tab(s: str) -> Option<Tab> {
         "services" => .Some(.Services)
         "activity" => .Some(.Activity)
         "automations" => .Some(.Automations)
+        "mission" => .Some(.Mission)
         _ => .None
     }
 }
@@ -82,7 +83,7 @@ pub fn parse_cli(args: Vec<str>) -> Result<Cli, str> {
             i += 2; continue
         }
         if a == "--tab" {
-            if i + 1 >= args.len() { return .Err("--tab requires one of: issues, worktrees, services, activity, automations") }
+            if i + 1 >= args.len() { return .Err("--tab requires one of: issues, worktrees, services, activity, automations, mission") }
             let .Some(t) = parse_tab(args[i + 1]) else { return .Err("Unknown --tab: ${args[i + 1]}") }
             c.tab = t
             i += 2; continue
@@ -106,7 +107,7 @@ fn usage() -> str {
         "  --reduced-motion             Jump instead of moving (also read from the desktop setting)"
         "  --width W --height H         Headless size in pt (default 1320x860)"
         "  --scale 1|2                  Headless backing scale (default 1)"
-        "  --tab NAME                   First tab: issues|worktrees|services|activity|automations"
+        "  --tab NAME                   First tab: issues|worktrees|services|activity|automations|mission"
         "  --init                       Write starter ~/.config/homelab-dash/config.toml"
         "  --force                      Overwrite existing config when used with --init"
         "  --daemon                     Run headless collector loop writing history.bin"
@@ -168,7 +169,7 @@ fn collect_into_lab(mut lab: Lab, cfg: Config, run_dir: str, scan: bool, now: i6
 
 /// Runs every check at once, hands each answer over the moment it arrives, then rests. Checks end
 /// within 8 seconds, so a dead machine delays nobody else and never the window.
-fn collect(move sink: std.sync.Sink<Arrived>, cfg: Config, run_dir: str) needs { Collector, std.sys.Clock, std.sys.Process } {
+fn collect(move sink: std.sync.Sink<Arrived>, cfg: Config, run_dir: str, receipt: str) needs { Collector, std.sys.Clock, std.sys.Process, std.sys.Fs } {
     let open = true
     let round = 0i64
     let every = cfg.interval_s
@@ -187,6 +188,10 @@ fn collect(move sink: std.sync.Sink<Arrived>, cfg: Config, run_dir: str) needs {
             }
             .None => {
                 open = live_collect_config(cfg, mut sink, run_dir, scan)
+                if open && scan {
+                    let sent = sink.send(Arrived { reading: .Build(last_playable(receipt, now)), at: now })
+                    open = sent is .Ok(_)
+                }
             }
         }
         let spent = (std.sys.Clock.now() - began).to_i64()
@@ -263,7 +268,7 @@ fn run_headless_render(cli: Cli, host: str, second: str, now: i64, zone: i64, pa
         return 2
     }
     let ok = true
-    let names = ["issues", "worktrees", "services", "activity", "automations"]
+    let names = ["issues", "worktrees", "services", "activity", "automations", "mission"]
     let looks = [("dark", Palette.builtin(false)), ("light", Palette.builtin(true)), ("synced", palette)]
     for (look, colors) in looks {
         if look == "synced" && (colors == looks[0].1 || colors == looks[1].1) { continue }
@@ -274,6 +279,19 @@ fn run_headless_render(cli: Cli, host: str, second: str, now: i64, zone: i64, pa
                 if !render_frame(lab, w, cli.height, cli.scale, "${cli.headless_out}/$look-$name-${w.to_u64()}.png") { ok = false }
             }
         }
+    }
+    // One outage, then a fresh round through the same handlers as the window.
+    let rig = Rig.new(demo_lab(host, second, now, zone), cli.width, cli.height)
+    next_round(mut rig, 430)
+    rig.lab.local_threads.ok_at -= 60
+    for tag in 7..10 {
+        let failed = std.sys.Output { status: .Code { code: 255 }, stdout: "", stderr: "No route to host" }
+        rig.lab.take(read_answer(tag, failed, host, second), rig.lab.now)
+    }
+    for name in ["pressure", "outage", "recovered"] {
+        if name == "outage" { rig.send(.Select(.Mission)) }
+        if name == "recovered" { next_round(mut rig, 342) }
+        if !render_frame(rig.lab, cli.width, cli.height, cli.scale, "${cli.headless_out}/$name.png") { ok = false }
     }
     if ok { 0 } else { 2 }
 }
@@ -308,8 +326,9 @@ fn run_window(cli: Cli, cfg: Config, hist_path: str, run_dir: str, zone: i64, pa
     }
     let motion_pref = if cli.reduced_motion || wants_reduced_motion() { ui.MotionPref.Reduced } else { ui.MotionPref.Full }
     let inbox: std.sync.Channel<Arrived> = std.sync.Channel.new(64)
+    let dir = std.path.parent(hist_path) ?? "."
     scope {
-        let worker = fork { collect(inbox.sink(), cfg, run_dir) }
+        let worker = fork { collect(inbox.sink(), cfg, run_dir, "$dir/verified-playable.json") }
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         r.font(FACE_TEXT, TEXT_FAMILY, 0u8)
         r.font(FACE_STRONG, TEXT_FAMILY, 2u8)
