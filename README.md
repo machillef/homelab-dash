@@ -104,7 +104,7 @@ Missing optional tools (k3s, Hermes, T3, Grove) leave the remaining panels worki
 
 ## Prerequisites & Development
 
-- **Linux** with [Blood](https://blood-lang.org) `0.0.29+`, `libwgpu_native.so` (on the library path or via `WGPU_LIB=/path/to/libwgpu_native.so`), and `ssh` (for remote hosts).
+- **Linux** with [Blood](https://blood-lang.org) `0.0.30+`, `libwgpu_native.so` (on the library path or via `WGPU_LIB=/path/to/libwgpu_native.so`), and `ssh` (for remote hosts).
 - Layout: `core/` (`homelab_core`: pure-`std` config, 4-byte ring buffer, binary CRC32C store, metrics), `collector/` (`homelab-collector`: standalone pure-`std` daemon), and `app/` (`homelab-dash`: GUI). Unit tests run on sanitized fixtures in `app/recorded/`.
 
 ```sh
